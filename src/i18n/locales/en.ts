@@ -6,6 +6,7 @@ export const en: Record<TranslationKey, string> = {
   'nav.operations': 'Operations',
   'nav.outboundB2bGroup': 'OUTBOUND B2B',
   'nav.outboundOnlineGroup': 'OUTBOUND ONLINE',
+  'nav.shippingGroup': 'SHIPPING & MANIFEST',
   'nav.masterData': 'Master Data',
   'nav.administration': 'Administration',
   
@@ -28,6 +29,8 @@ export const en: Record<TranslationKey, string> = {
   'nav.onlineSorting': 'Basket Sorting',
   'nav.onlinePacking': 'Online Packing',
   'nav.onlineHistory': 'Online Order History',
+  'nav.shippingManifest': 'Courier Manifest & Shipping',
+  'nav.webhookApi': 'Marketplace Webhook',
   'nav.outboundQuick': 'Quick Outbound',
   'nav.warehouseTransfer': 'Warehouse & Transfer',
   'nav.stockOpname': 'Stock Opname (DCC)',
@@ -363,8 +366,8 @@ export const en: Record<TranslationKey, string> = {
   'receipt.totalItems': 'TOTAL PACKAGE ITEMS:',
 
   // Login Screen
-  'login.title': 'TRUEBLUE WMS System Access',
-  'login.subtitle': 'Sign in with your invited Supabase operator account.',
+  'login.title': 'WMS System Access',
+  'login.subtitle': 'Sign in with your registered operator account.',
   'login.brandTag': 'WAREHOUSE OPERATION',
   'login.brandDesc': 'Modern supermarket warehouse inventory system: control FMCG & groceries inventory, FEFO expiry date tracking, supplier inbound receiving, and real-time store orders.',
   'login.featureFefo': 'FEFO Expiry Date Control (First-Expired-First-Out)',

@@ -1,0 +1,40 @@
+{
+  "companyId": "trueblue",
+  "appName": "TRUEBLUE WMS",
+  "companyName": "TRUEBLUE",
+  "tagline": "WAREHOUSE OPERATION",
+  "logo": "/trueblue-wms-logo.png",
+  "favicon": "/trueblue-wms-logo.png",
+  "color": "#2f6feb",
+  "theme": "light",
+  "accent": "blue",
+  "storagePrefix": "trueblue_wms",
+  "copyright": "© 2026 TRUEBLUE WMS — Copyright by KHOERUL AMRI. All rights reserved.",
+  "supportEmail": "",
+  "address": "",
+  "stockMonitoringOnly": false,
+  "provider": "supabase",
+  "domain": "localhost",
+  "modules": {
+    "inbound": true,
+    "inventory": true,
+    "outboundB2B": true,
+    "outboundOnline": true,
+    "picking": true,
+    "packing": true,
+    "shipping": true,
+    "returns": true,
+    "stockOpname": true,
+    "reconciliation": true,
+    "reporting": true,
+    "marketplace": true,
+    "erp": true
+  },
+  "license": {
+    "key": "MASTER-DEV-UNLIMITED",
+    "expiresAt": null,
+    "gracePeriodDays": 14,
+    "maxBranches": 50,
+    "maxUsers": 250
+  }
+}

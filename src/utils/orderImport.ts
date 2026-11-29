@@ -1,8 +1,7 @@
 
-import type { CatalogItem, StockItem, OutboundItem } from '../types';
+import type { StockItem, OutboundItem } from '../types';
 import { getAvailableStockPool, getExpiredStatus, isZoneOrUrbanLocation, normalizeDateToDmy, isNoExpiryDate } from './calculations';
-import { buildBundleMap, isBundleCatalogItem, normalizeBundleSkuKey } from './bundleExplode';
-export type ImportLine = { row:number; orderNumber:string; skuId:string; qty:number; customerName:string; customerAddress:string; customerPhone:string; noPo:string; batchNumber:string; errors:string[]; bundleSource?:string };
+export type ImportLine = { row:number; orderNumber:string; skuId:string; qty:number; customerName:string; customerAddress:string; customerPhone:string; noPo:string; batchNumber:string; errors:string[] };
 export const ORDER_IMPORT_TEMPLATE_HEADERS = [
   'No Order',
   'SKU',
@@ -10,7 +9,6 @@ export const ORDER_IMPORT_TEMPLATE_HEADERS = [
   'Pelanggan',
   'Alamat Pelanggan',
   'Telepon Pelanggan',
-  'Batch Number',
   'No PO',
 ] as const;
 export const ORDER_IMPORT_TEMPLATE_COL_WIDTHS = [
@@ -21,9 +19,8 @@ export const ORDER_IMPORT_TEMPLATE_COL_WIDTHS = [
   { wch: 60 },
   { wch: 24 },
   { wch: 22 },
-  { wch: 22 },
 ] as const;
-const aliases:Record<string,string> = { noorder:'orderNumber', nomororder:'orderNumber', ordernumber:'orderNumber', orderid:'orderNumber', nomortransaksiplatform:'orderNumber', sku:'skuId', skuid:'skuId', kodebarang:'skuId', kodeproduk:'skuId', qty:'qty', jumlah:'qty', qtypcs:'qty', produkqty:'qty', customer:'customerName', pelanggan:'customerName', namapelanggan:'customerName', customername:'customerName', namapenerima:'customerName', alamat:'customerAddress', alamatpelanggan:'customerAddress', alamatpenerima:'customerAddress', customeraddress:'customerAddress', address:'customerAddress', teleponpelanggan:'customerPhone', telepon:'customerPhone', nomortelepon:'customerPhone', nohp:'customerPhone', hp:'customerPhone', customerphone:'customerPhone', phone:'customerPhone', nomorhppenerima:'customerPhone', nopo:'noPo', nomorpo:'noPo', po:'noPo', ponumber:'noPo', pono:'noPo', purchaseorder:'noPo', batch:'batchNumber', nomorbatch:'batchNumber', batchnumber:'batchNumber' };
+const aliases:Record<string,string> = { noorder:'orderNumber', nomororder:'orderNumber', ordernumber:'orderNumber', orderid:'orderNumber', sku:'skuId', skuid:'skuId', kodebarang:'skuId', qty:'qty', jumlah:'qty', qtypcs:'qty', customer:'customerName', pelanggan:'customerName', namapelanggan:'customerName', customername:'customerName', alamat:'customerAddress', alamatpelanggan:'customerAddress', alamatpenerima:'customerAddress', customeraddress:'customerAddress', address:'customerAddress', teleponpelanggan:'customerPhone', telepon:'customerPhone', nomortelepon:'customerPhone', nohp:'customerPhone', hp:'customerPhone', customerphone:'customerPhone', phone:'customerPhone', nopo:'noPo', nomorpo:'noPo', po:'noPo', ponumber:'noPo', pono:'noPo', purchaseorder:'noPo', batch:'batchNumber', nomorbatch:'batchNumber', batchnumber:'batchNumber' };
 export function parseOrderTable(table:unknown[][]):ImportLine[] {
  if(table.length<2) throw new Error('File harus memiliki header dan minimal satu baris order.');
  const headers=table[0].map(v=>aliases[String(v??'').toLowerCase().replace(/[^a-z0-9]/g,'')]||'');
@@ -36,7 +33,7 @@ export function parseOrderTable(table:unknown[][]):ImportLine[] {
   const errors:string[]=[];
   if(!data.orderNumber||data.orderNumber.length>128)errors.push('No Order wajib diisi, maksimal 128 karakter.');
   if(!data.skuId||data.skuId.length>128)errors.push('SKU wajib diisi, maksimal 128 karakter.');
-  if(!/^[1-9][0-9]*(?:\.0+)?$/.test(data.qty||'')||!Number.isSafeInteger(Number(data.qty)))errors.push('Qty harus bilangan bulat positif dalam pcs, tanpa pemisah ribuan.');
+  if(!/^[1-9][0-9]*$/.test(data.qty||'')||!Number.isSafeInteger(Number(data.qty)))errors.push('Qty harus bilangan bulat positif dalam pcs, tanpa pemisah ribuan.');
   if((data.customerName||'').length>200||(data.noPo||'').length>128||(data.batchNumber||'').length>128)errors.push('Pelanggan maksimal 200 karakter; PO dan batch maksimal 128.');
   if((data.customerAddress||'').length>1000)errors.push('Alamat pelanggan maksimal 1.000 karakter.');
   if((data.customerPhone||'').length>40)errors.push('Telepon pelanggan maksimal 40 karakter.');
@@ -54,59 +51,14 @@ export function parseOrderTable(table:unknown[][]):ImportLine[] {
   return {...line,errors};
  });
 }
-export function expandImportLinesForBundles(lines:ImportLine[], catalog?:CatalogItem[]):ImportLine[]{
- if(!catalog||catalog.length===0)return lines;
- const bundleMap=buildBundleMap(catalog);
- if(bundleMap.size===0)return lines;
- const merged=new Map<string,ImportLine>();
- const orderList:ImportLine[]=[];
- const addOrMerge=(entry:ImportLine)=>{
-  const key=JSON.stringify([entry.orderNumber.toUpperCase(),entry.skuId.toUpperCase()]);
-  const existing=merged.get(key);
-  if(existing){
-   existing.qty+=entry.qty;
-   const errSet=new Set([...existing.errors,...entry.errors]);
-   existing.errors=Array.from(errSet);
-   if(entry.bundleSource){
-    const parts=new Set([existing.bundleSource,entry.bundleSource].filter(Boolean));
-    existing.bundleSource=Array.from(parts).join(', ');
-   }
-  }else{
-   const copy={...entry,errors:[...entry.errors]};
-   merged.set(key,copy);
-   orderList.push(copy);
-  }
- };
- for(const line of lines){
-  const bundle=bundleMap.get(normalizeBundleSkuKey(line.skuId));
-  if(bundle&&isBundleCatalogItem(bundle)&&bundle.bundleComponents&&line.qty>0){
-   const sourceLabel=`${normalizeBundleSkuKey(bundle.skuId)} x${line.qty}`;
-   for(const comp of bundle.bundleComponents){
-    const compSku=normalizeBundleSkuKey(comp.skuId);
-    if(!compSku)continue;
-    addOrMerge({
-     ...line,
-     skuId:compSku,
-     qty:line.qty*comp.qty,
-     bundleSource:sourceLabel,
-    });
-   }
-  }else{
-   addOrMerge(line);
-  }
- }
- return orderList;
-}
-
-export function planOrderImport(lines:ImportLine[],stock:StockItem[],history:OutboundItem[],warehouseId:string,catalog?:CatalogItem[]){
- const expandedLines=expandImportLinesForBundles(lines,catalog);
+export function planOrderImport(lines:ImportLine[],stock:StockItem[],history:OutboundItem[],warehouseId:string){
  const validEd=(v:string | undefined | null)=>{if(isNoExpiryDate(v))return true;const norm=normalizeDateToDmy(v);if(norm==='No Expired'||norm==='--')return true;if(!/^\d{2}\/\d{2}\/\d{4}$/.test(norm))return false;const [d,m,y]=norm.split('/').map(Number),dt=new Date(y,m-1,d);return dt.getFullYear()===y&&dt.getMonth()===m-1&&dt.getDate()===d;};
  const pool=getAvailableStockPool(stock,history).filter(s=>(s.warehouseId||'WH-CENTRAL')===warehouseId&&validEd(s.expiredDate)&&!['Expired','Damage'].includes(getExpiredStatus(s.expiredDate))&&!['Expired','Damage'].includes(s.status)).map(s=>({...s})).sort((a,b)=>{
   const date=(v:string)=>{v=normalizeDateToDmy(v);return /^\d{2}\/\d{2}\/\d{4}$/.test(v)?v.slice(6)+v.slice(3,5)+v.slice(0,2):'99999999'};
   return date(a.expiredDate).localeCompare(date(b.expiredDate))||a.location.localeCompare(b.location,undefined,{numeric:true})||a.id.localeCompare(b.id);
  });
  const existing=new Set(history.filter(o=>o.status!=='Cancelled').flatMap(o=>[o.orderNumber,o.referenceNumber]).filter(Boolean).map(n=>n!.trim().toUpperCase()));
- return expandedLines.map(line=>{
+ return lines.map(line=>{
   const errors=[...line.errors],allocations:{stock:StockItem;qty:number}[]=[];
   if(existing.has(line.orderNumber.toUpperCase()))errors.push('Nomor order sudah terdaftar (aktif/selesai) di cabang ini.');
   const matches=pool.filter(s=>s.skuId.toUpperCase()===line.skuId&&s.qty>0);

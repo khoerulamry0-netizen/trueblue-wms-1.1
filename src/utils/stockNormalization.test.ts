@@ -130,7 +130,7 @@ test('keeps same SKU and location in two warehouses as separate rows', () => {
   assert.equal(result.reduce((total, item) => total + item.qty, 0), 300);
 });
 
-test('builds one force-push plan containing stock upserts and empty-flag deletion', () => {
+test('builds one force-push plan without deleting an absent empty flag', () => {
   const oldRows = [{ ...stockRecord(), id: 'old-row', __wms_revision: 3 }];
   const newRows = [
     { ...stockRecord(), id: 'new-row', __wms_revision: 0 },
@@ -144,7 +144,6 @@ test('builds one force-push plan containing stock upserts and empty-flag deletio
   });
 
   assert.deepEqual(plan.map(operation => [operation.type, operation.id, operation.expectedRevision]), [
-    ['delete', 'SYSTEM_EMPTY_FLAG', null],
     ['set', 'new-row', 0],
     ['set', 'existing-row', 5],
     ['delete', 'old-row', 3]
@@ -160,6 +159,11 @@ test('keeps ordinary stock saves diff-based and empty-stock flag creation unchan
 
   assert.deepEqual(
     buildStockWritePlan([unchanged, changed], [unchanged], emptyFlag)
+      .map(operation => [operation.type, operation.id]),
+    [['set', 'changed-row']]
+  );
+  assert.deepEqual(
+    buildStockWritePlan([unchanged, changed], [unchanged, emptyFlag], emptyFlag)
       .map(operation => [operation.type, operation.id]),
     [['delete', 'SYSTEM_EMPTY_FLAG'], ['set', 'changed-row']]
   );
@@ -248,7 +252,7 @@ test('queues force-push writes with snapshot-pinned revisions and strips revisio
   const rows = [{ ...stockRecord(), id: 'stock-a', __wms_revision: 7 }];
   const plan = buildStockWritePlan(rows, rows, { ...rows[0], id: 'SYSTEM_EMPTY_FLAG' }, {
     forceUpserts: true,
-    expectedRevisions: new Map([['stock-a', 7]])
+    expectedRevisions: new Map([['stock-a', 7], ['SYSTEM_EMPTY_FLAG', 4]])
   });
   const writes: Array<{ type: string; id: string; revision: number | null; payload?: object }> = [];
   const batch = {
@@ -269,7 +273,7 @@ test('queues force-push writes with snapshot-pinned revisions and strips revisio
   );
 
   assert.deepEqual(writes.map(({ type, id, revision }) => [type, id, revision]), [
-    ['delete', 'SYSTEM_EMPTY_FLAG', null],
+    ['delete', 'SYSTEM_EMPTY_FLAG', 4],
     ['set', 'stock-a', 7]
   ]);
   assert.equal(writes[1].payload && '__wms_revision' in writes[1].payload, false);

@@ -213,7 +213,7 @@ export default function BackupRecovery({ onClose }: { onClose: () => void }) {
     }
 
     const timeStr = new Date().toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '_');
-    const fileName = `TRUEBLUE-backup-${branch}-${timeStr}.json`;
+    const fileName = `TKS-backup-${branch}-${timeStr}.json`;
     const jsonContent = JSON.stringify(exportData, null, 2);
 
     return { fileName, jsonContent, exportData };
@@ -267,7 +267,7 @@ export default function BackupRecovery({ onClose }: { onClose: () => void }) {
       const metadata = {
         name: fileName,
         mimeType: 'application/json',
-        description: `TRUEBLUE WMS Auto Backup Cabang ${branch} pukul 19:00 WIB`
+        description: `TKS WMS Auto Backup Cabang ${branch} pukul 19:00 WIB`
       };
 
       const boundary = '-------314159265358979323846';
@@ -352,7 +352,7 @@ export default function BackupRecovery({ onClose }: { onClose: () => void }) {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = 'TRUEBLUE-backup-' + branch + '-' + id + '.json';
+        a.download = 'TKS-backup-' + branch + '-' + id + '.json';
         document.body.appendChild(a);
         a.click();
         a.remove();

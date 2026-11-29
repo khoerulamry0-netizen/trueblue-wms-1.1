@@ -77,7 +77,6 @@ test('baseline sorting routes scans automatically and keeps completion and error
     const input = () => document.querySelector(`input[placeholder="${placeholder}"]`);
     assert.equal(document.activeElement, input());
     assert.equal(button('Selesaikan sortir').disabled, true);
-    await flush(() => button('BIG BASKET OFF').click());
     assert.equal(document.activeElement, input());
     const scan = async code => {
       await flush(() => setInput(placeholder, code));

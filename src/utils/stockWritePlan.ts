@@ -50,7 +50,7 @@ export function buildStockWritePlan<T extends { id: string }>(
 
   if (newStock.length === 0) {
     newMap.set(emptyFlag.id, emptyFlag);
-  } else if (oldMap.has(emptyFlag.id)) {
+  } else if (oldMap.has(emptyFlag.id) || (forceUpserts && expectedRevisions?.has(emptyFlag.id))) {
     operations.push({
       type: 'delete',
       id: emptyFlag.id,

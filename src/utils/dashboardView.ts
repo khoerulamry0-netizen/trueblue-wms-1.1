@@ -1,4 +1,5 @@
-import type { DccLog, OutboundItem, StockItem, ReturnItem } from '../types';
+import { buildCatalogLookupMap, normalizeSkuKey } from './catalogSync';
+import type { CatalogItem, DccLog, OutboundItem, StockItem, ReturnItem } from '../types';
 import { getCompletedOutbound, getItemStockBreakdown, getLockedStockSummary, getStockStatus, isStockPickable, isToday, type LockedStockSummary } from './calculations';
 import { getInventorySkuTotals, inventorySkuKey } from './inventoryView';
 
@@ -54,6 +55,30 @@ export function initialOutboundMode(role?: string, requested?: OutboundMode): Ou
 export const canBrowseInventory = (role?: string) => ['Administrator', 'Admin', 'Viewer'].includes(role || '');
 export const canOpenWork = (role: string | undefined, stage: 'pick' | 'validate') => ['Administrator', 'Admin'].includes(role || '') || (role === 'Picker' && stage === 'pick') || (role === 'Packer' && stage === 'validate');
 export const isOrderRowPicked = (order: OutboundItem) => order.picked === true || order.isPicked === true;
+
+const monthInJakarta = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jakarta', year: 'numeric', month: '2-digit' });
+
+export function getMonthlyTurnover(orders: OutboundItem[], catalog: CatalogItem[], now = new Date()) {
+  const [year, month] = monthInJakarta.format(now).split('-').map(Number);
+  const months = Array.from({ length: 6 }, (_, index) => ({
+    month: new Date(Date.UTC(year, month - 6 + index, 1)).toISOString().slice(0, 7),
+    amount: 0,
+    unpricedQty: 0,
+  }));
+  const byMonth = new Map(months.map(row => [row.month, row]));
+  const catalogMap = buildCatalogLookupMap(catalog);
+  for (const order of orders) {
+    if (order.status !== 'Completed' || !Number.isFinite(order.qty) || order.qty <= 0) continue;
+    const timestamp = Date.parse(order.completedAt || order.packedAt || order.timestamp);
+    if (!Number.isFinite(timestamp) || timestamp > now.getTime()) continue;
+    const row = byMonth.get(monthInJakarta.format(timestamp));
+    if (!row) continue;
+    const price = catalogMap.get(normalizeSkuKey(order.skuId))?.sellingPrice;
+    if (price == null) row.unpricedQty += order.qty;
+    else row.amount += order.qty * price;
+  }
+  return months.reverse();
+}
 
 export function getDashboardView(stock: StockItem[], orders: OutboundItem[], logs: DccLog[], lang: 'id' | 'en' = 'id', returns: ReturnItem[] = []) {
   const locked = getLockedStockSummary(orders);

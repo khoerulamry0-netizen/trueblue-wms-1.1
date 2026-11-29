@@ -13,7 +13,8 @@ import {
   X,
   AlertCircle,
   Save,
-  Plus
+  Plus,
+  Webhook
 } from 'lucide-react';
 import HqDashboard from './HqDashboard';
 import BackupRecovery from './BackupRecovery';
@@ -33,12 +34,16 @@ type Branch = { id: string; name: string; operation_type?: BranchOperationType }
 export default function BranchPanel({
   currentUser,
   navigationTarget,
+  branchMasterOnly = false,
   onAction,
+  onOpenWebhook,
   onBranchOperationTypeChange,
 }: {
   currentUser: UserAccount | null;
   navigationTarget?: HTMLElement | null;
+  branchMasterOnly?: boolean;
   onAction?: () => void;
+  onOpenWebhook?: () => void;
   onBranchOperationTypeChange?: (op: BranchOperationType) => void;
 }) {
   const { language } = useLanguage();
@@ -259,10 +264,11 @@ export default function BranchPanel({
         </label>
       </div>
 
-      {navigationTarget && ['Admin', 'Administrator'].includes(currentUser?.role || '') &&
+      {navigationTarget && (hq || (!branchMasterOnly && currentUser?.role === 'Admin')) &&
         createPortal(
           <nav aria-label={language === 'en' ? 'Branch administration' : 'Administrasi cabang'} onClick={onAction}>
             <p className="blues-nav-caption">{language === 'en' ? 'Administration' : 'Administrasi'}</p>
+            {!branchMasterOnly && <>
             {hq && (
               <button className="blues-nav-link" onClick={() => setHqOpen(true)}>
                 <Network size={18} />
@@ -303,6 +309,7 @@ export default function BranchPanel({
               <ArrowLeftRight size={18} />
               <span>{language === 'en' ? 'Branch Transfer' : 'Transfer Cabang'}</span>
             </button>
+            </>}
             {hq && (
               <button className="blues-nav-link" onClick={() => setSenderOpen(true)}>
                 <Building2 size={18} />
@@ -313,6 +320,12 @@ export default function BranchPanel({
               <button className="blues-nav-link" onClick={() => setOpen(true)}>
                 <Building2 size={18} />
                 <span>{language === 'en' ? 'Branch Master' : 'Master Cabang'}</span>
+              </button>
+            )}
+            {!branchMasterOnly && onOpenWebhook && (
+              <button className="blues-nav-link" onClick={onOpenWebhook}>
+                <Webhook size={18} />
+                <span>{language === 'en' ? 'Marketplace Webhook' : 'Webhook Marketplace'}</span>
               </button>
             )}
           </nav>,

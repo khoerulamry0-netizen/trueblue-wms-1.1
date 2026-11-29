@@ -36,6 +36,7 @@ export type StockItemInput = Omit<
 };
 
 export interface OutboundItem {
+  packingBoxes?: Array<{ boxNumber: string; qty: number }>;
   createdBy?: string;
   createdById?: string;
   createdAt?: string;
@@ -96,8 +97,6 @@ export interface OutboundItem {
   orderSource?: string;
   orderTypeAssignedAt?: string;
   orderTypeAssignedBy?: string;
-  bundleSku?: string;
-  bundleQty?: number;
 }
 
 export type BranchOperationType = 'B2B' | 'ONLINE' | 'HYBRID';
@@ -160,15 +159,31 @@ export interface PhysicalAuditItem {
   operator: string;
   notes: string;
   isAdjusted?: boolean;
-}
-
-export interface BundleComponent {
-  skuId: string;
-  skuName?: string;
-  qty: number;
+  countOperatorId?: string;
+  itemCount?: {
+    barcode: string;
+    brand: string;
+    reason: 'GOOD' | 'DAMAGE';
+    box: string;
+    warehouseId: string;
+    state: 'RECORDED' | 'PENDING' | 'RECONCILED';
+    reviewedAt?: string;
+    reviewedBy?: string;
+    reviewedSkuId?: string;
+    reviewNote?: string;
+  };
+  stockCount?: {
+    sessionId: string;
+    mode: 'DCC' | 'OPNAME';
+    state: 'PENDING' | 'RECOUNT' | 'APPROVED';
+    stockId: string;
+    warehouseId: string;
+    revision: number | null;
+  };
 }
 
 export interface CatalogItem {
+  sellingPrice?: number | null;
   id: string; // SKU ID
   skuId: string;
   skuName: string;
@@ -178,8 +193,6 @@ export interface CatalogItem {
   barcode?: string;
   qtyCtnSize: number;
   qtyInnerSize: number;
-  isBundle?: boolean;
-  bundleComponents?: BundleComponent[];
 }
 
 export interface ReturnItem {

@@ -1,4 +1,5 @@
 import {createPortal} from 'react-dom';
+import BoxReceiptButtons from './BoxReceiptButtons';
 import ShippingReceiptModal,{type ShippingOrderData} from './ShippingReceiptModal';
 import {getOrderStageHistory} from '../utils/orderStageHistory';
 import {resolveItemBasketCodes} from '../utils/masterBasketTracker';
@@ -749,6 +750,11 @@ export default function HistoryOrder({
               </td>
               <td className="py-2.5 px-4 text-right font-bold text-rose-400 font-mono">
                 {formatNumber(item.qty)}
+                {item.packingBoxes?.length ? <ul aria-label="No Box" className="mt-1 flex flex-wrap justify-end gap-1 font-sans font-normal text-slate-400">
+                  {item.packingBoxes.map(box => <li key={box.boxNumber} className="whitespace-nowrap rounded border border-indigo-500/30 px-1.5 py-0.5 text-[10px]">
+                    No Box <strong>{box.boxNumber}</strong> ({formatNumber(box.qty)} pcs)
+                  </li>)}
+                </ul> : null}
               </td>
               <td className="py-2.5 px-4 text-center">
                 <span
@@ -935,6 +941,7 @@ export default function HistoryOrder({
               </span>
             </div>
 
+            <BoxReceiptButtons items={orderGroup.items} currentUser={currentUser} />
             {orderGroup.orderStatus !== 'Cancelled' && (
               <button
                 type="button"
@@ -1956,6 +1963,11 @@ export default function HistoryOrder({
                       </td>
                       <td className="py-3 px-4 text-right font-bold text-rose-400 font-mono">
                         {formatNumber(item.qty)}
+                        {item.packingBoxes?.length ? <ul aria-label="No Box" className="mt-1 flex flex-wrap justify-end gap-1 font-sans font-normal text-slate-400">
+                          {item.packingBoxes.map(box => <li key={box.boxNumber} className="whitespace-nowrap rounded border border-indigo-500/30 px-1.5 py-0.5 text-[10px]">
+                            No Box <strong>{box.boxNumber}</strong> ({formatNumber(box.qty)} pcs)
+                          </li>)}
+                        </ul> : null}
                       </td>
                       <td className="py-3 px-4 text-center">
                         <span className={`px-2 py-0.5 rounded text-[10px] font-extrabold uppercase ${

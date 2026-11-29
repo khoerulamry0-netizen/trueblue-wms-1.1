@@ -1,13 +1,17 @@
 import React, { useMemo } from 'react';
 import { Edit3, Eye, History, MapPin, Printer, Trash2 } from 'lucide-react';
-import type { StockItem } from '../types';
+import type { CatalogItem, StockItem } from '../types';
 import { formatNumber, getItemStockBreakdown, getProductCategory, isStockPickable, type LockedStockSummary } from '../utils/calculations';
 import { getBarcodeForSku } from '../data/barcodeMap';
 import { getInventorySkuTotals, groupStockBySku, inventoryDateLabel, inventoryMovementLabel, inventoryStatus } from '../utils/inventoryView';
 import { useLanguage } from '../i18n/LanguageContext';
+import { normalizeSkuKey } from '../utils/catalogSync';
 import './InventoryStockTable.css';
 
+const rupiah = new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0, maximumFractionDigits: 20 });
+
 type Props = {
+  catalogMap: ReadonlyMap<string, CatalogItem>;
   stock: StockItem[];
   summaryStock: StockItem[];
   matchedStock: StockItem[];
@@ -20,7 +24,7 @@ type Props = {
   onDelete: (item: StockItem) => void;
 };
 
-export default function InventoryStockTable({ stock, summaryStock, matchedStock, locked, scopeLabel, isAdmin, onHistory, onPrint, onEdit, onDelete }: Props) {
+export default function InventoryStockTable({ catalogMap, stock, summaryStock, matchedStock, locked, scopeLabel, isAdmin, onHistory, onPrint, onEdit, onDelete }: Props) {
   const { t, language } = useLanguage();
   const totals = useMemo(() => getInventorySkuTotals(summaryStock, locked), [summaryStock, locked]);
   const groups = useMemo(() => groupStockBySku(stock), [stock]);
@@ -42,13 +46,16 @@ export default function InventoryStockTable({ stock, summaryStock, matchedStock,
         {groups.length === 0 && <tbody><tr><td colSpan={7} className="stock-empty">{t('stock.noMatch')}</td></tr></tbody>}
         {groups.map(group => {
           const item = group.items[0], total = totals.get(group.key)!;
-          const barcode = getBarcodeForSku(item.skuId);
+          const mappedBarcode = getBarcodeForSku(item.skuId);
+          const barcode = item.barcode || (mappedBarcode !== '-' ? mappedBarcode : '-');
+          const brand = item.brand || group.items.find(r => r.brand)?.brand || '-';
+          const sellingPrice = catalogMap.get(normalizeSkuKey(item.skuId))?.sellingPrice;
           return <tbody key={group.key} className="stock-group-tbody" aria-label={`SKU ${item.skuId}`}>
             <tr className="stock-group-row"><th scope="rowgroup" colSpan={7} className="stock-group-heading">
               <div className="stock-group-layout">
                 <div className="stock-product">
                   <button type="button" className="stock-product-link" title={t('stock.viewHistory')} onClick={() => onHistory(item)}><span>SKU {item.skuId}</span><strong>{item.skuName}</strong><History size={15}/></button>
-                  <div className="stock-product-meta"><span>{inventoryMovementLabel(getProductCategory(item.skuId, item.skuName), language)}</span>{barcode && barcode !== '-' && <span>Barcode: {barcode}</span>}</div>
+                  <div className="stock-product-meta"><span>Brand: {brand}</span><span>Barcode: {barcode}</span><span>{language === 'en' ? 'Selling price' : 'Harga Jual'}: <strong>{sellingPrice == null ? '?' : rupiah.format(sellingPrice)}</strong></span><span>{inventoryMovementLabel(getProductCategory(item.skuId, item.skuName), language)}</span></div>
                   <small>{t('stock.showingMatch', { count: group.items.length, total: matchedGroups.get(group.key) || 0, rows: total.rows })}</small>
                 </div>
                 <dl className="stock-sku-summary" aria-label={`Ringkasan SKU ${item.skuId}`}>

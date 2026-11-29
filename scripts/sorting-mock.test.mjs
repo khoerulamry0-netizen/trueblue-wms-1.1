@@ -1,3 +1,4 @@
+import { selectSortLoadCandidates } from '../src/utils/orderSorting.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createMockEngine } from './sorting-mock/mock-engine.mjs';
@@ -132,8 +133,8 @@ test('completed batch stays excluded on reload and refresh; retry only replays t
     compilerOptions:{target:ts.ScriptTarget.ES2022, module:ts.ModuleKind.None}
   }).outputText;
   const load = Function('pendingOrders', 'sortTaskInput', 'sortSaveBusy', 'sortStarted', 'loadSortingReferences',
-    'setSortNotification', 'playBuzzer', 'speakVoice', compiled)(
-    pendingOrders, 'MOCK-BATCH', {current:false}, false, undefined, value => { notification = value; }, () => {}, () => {});
+    'setSortNotification', 'playBuzzer', 'speakVoice', 'selectSortLoadCandidates', 'orderHistory', compiled)(
+    pendingOrders, 'MOCK-BATCH', {current:false}, false, undefined, value => { notification = value; }, () => {}, () => {}, selectSortLoadCandidates, snapshot);
   await load();
   assert.match(notification.message, /Tidak ada pesanan aktif/);
   assert.equal(selectSortingOrders(h.engine.orders(), null).length, 0, 'fresh page reads completed server snapshot');
