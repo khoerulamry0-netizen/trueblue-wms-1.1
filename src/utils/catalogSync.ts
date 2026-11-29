@@ -81,6 +81,7 @@ export interface ParsedCatalogSheetRow {
   barcode: string;
   qtyCtnSize: number;
   qtyInnerSize: number;
+  sellingPrice?: number;
   status: 'NEW' | 'UPDATE' | 'INVALID';
   errorReason?: string;
 }
@@ -127,6 +128,8 @@ const NAME_HEADER_ALIASES = [
   'deskripsi',
   'title',
 ];
+
+const PRICE_HEADER_ALIASES = ['hargajualrp', 'hargajual', 'sellingprice'];
 
 const BRAND_HEADER_ALIASES = ['brand', 'merk', 'merek', 'pabrik', 'produsen', 'vendor'];
 const BARCODE_HEADER_ALIASES = [
@@ -270,9 +273,15 @@ export function parseCatalogSheetRows(
     const rawBarcodeVal = pickFieldByAliases(row, BARCODE_HEADER_ALIASES);
     const rawCtnVal = pickFieldByAliases(row, CTN_HEADER_ALIASES);
     const rawInnerVal = pickFieldByAliases(row, INNER_HEADER_ALIASES);
+    const rawPrice = pickFieldByAliases(row, PRICE_HEADER_ALIASES);
+    const priceText = String(rawPrice ?? '').trim();
+    const sellingPrice = typeof rawPrice === 'number' ? rawPrice
+      : priceText === '' ? undefined
+      : /^\d+(?:[.,]\d+)?$/.test(priceText) ? Number(priceText.replace(',', '.')) : NaN;
+    const invalidPrice = sellingPrice !== undefined && (!Number.isFinite(sellingPrice) || sellingPrice < 0);
 
     const rawSkuId = normalizeSkuKey(String(rawSkuVal ?? '').replace(/^['#]/, ''));
-    const rawSkuName = String(rawNameVal ?? '').trim().replace(/\s+/g, ' ');
+    const rawSkuName = String(rawNameVal ?? '').trim().replace(/\s+/g, ' ') || rawSkuId;
     const rawBrandInput = String(rawBrandVal ?? '').trim();
     const rawBarcodeInput = String(rawBarcodeVal ?? '').trim();
 
@@ -298,20 +307,6 @@ export function parseCatalogSheetRows(
     const preservedCtnSize = parsedCtn ?? existingCat?.qtyCtnSize ?? fallbackSizes.qtyCtnSize ?? 144;
     const preservedInnerSize = parsedInner ?? existingCat?.qtyInnerSize ?? fallbackSizes.qtyInnerSize ?? 12;
 
-    if (!rawSkuName) {
-      parsed.push({
-        skuId: rawSkuId,
-        skuName: '-',
-        brand: rawBrandInput || existingCat?.brand || resolveBrand(rawSkuId, rawSkuName),
-        barcode: rawBarcodeInput || existingCat?.barcode || resolveBarcode(rawSkuId),
-        qtyCtnSize: preservedCtnSize,
-        qtyInnerSize: preservedInnerSize,
-        status: 'INVALID',
-        errorReason: 'Nama Barang Kosong',
-      });
-      return;
-    }
-
     const effectiveBrand = rawBrandInput
       ? resolveBrand(rawSkuId, rawSkuName, rawBrandInput)
       : existingCat?.brand || resolveBrand(rawSkuId, rawSkuName, '');
@@ -329,8 +324,15 @@ export function parseCatalogSheetRows(
       barcode: effectiveBarcode,
       qtyCtnSize: preservedCtnSize,
       qtyInnerSize: preservedInnerSize,
-      status: existingCat ? 'UPDATE' : 'NEW',
+      ...(invalidPrice
+        ? { status: 'INVALID', errorReason: 'Harga jual harus berupa angka, minimal 0.' }
+        : { status: existingCat ? 'UPDATE' : 'NEW', ...(sellingPrice === undefined ? {} : { sellingPrice }) }),
     };
+
+    if (invalidPrice) {
+      parsed.push(nextRow);
+      return;
+    }
 
     const prevIdx = validIndexBySku.get(rawSkuId);
     if (prevIdx !== undefined) {

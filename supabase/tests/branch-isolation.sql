@@ -9,6 +9,8 @@ update public.profiles set branch_id='TEST_A',role='Admin',is_active=true where 
 update public.profiles set branch_id='TEST_B',role='Picker',is_active=true where id='00000000-0000-4000-8000-0000000000b1';
 update public.profiles set branch_id='TEST_A',role='Viewer',is_active=true where id='00000000-0000-4000-8000-0000000000c1';
 insert into public.wms_documents(branch_id,collection_name,document_id,payload) values('TEST_A','settings','scope-test','{"value":"A"}'),('TEST_B','settings','scope-test','{"value":"B"}');
+insert into auth.users(id,email,raw_user_meta_data) values('00000000-0000-4000-8000-0000000000c2','branch-test-hq@example.invalid','{}');
+update public.profiles set role='Administrator',is_active=true where id='00000000-0000-4000-8000-0000000000c2';
 set local role authenticated;
 select set_config('request.jwt.claim.sub','00000000-0000-4000-8000-0000000000a1',true);
 do $$
@@ -46,7 +48,7 @@ do $$begin
  insert into public.wms_documents(branch_id,collection_name,document_id,payload) values('TEST_A','settings','viewer-denied','{}');
  raise exception 'FAIL: viewer writes';exception when insufficient_privilege then null;end;
 end $$;
-select set_config('request.jwt.claim.sub','ce9a985f-65b4-433b-a933-a0a079d30a53',true);
+select set_config('request.jwt.claim.sub','00000000-0000-4000-8000-0000000000c2',true);
 do $$declare n integer;begin
  select count(*) into n from public.wms_documents where document_id='scope-test';
  if n<>2 then raise exception 'FAIL: HQ cannot read network';end if;

@@ -189,7 +189,7 @@ export default function InventoryList({
   // Import states
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
   const [importText, setImportText] = useState('');
-  const [importMode, setImportMode] = useState<'merge' | 'overwrite' | 'replace'>('merge');
+  const [importMode, setImportMode] = useState<'merge' | 'overwrite' | 'replace'>('overwrite');
   const [dragActive, setDragActive] = useState(false);
   const [importConfirmModal, setImportConfirmModal] = useState<{
     isOpen: boolean;
@@ -267,8 +267,8 @@ export default function InventoryList({
 
     const maxScanLines = Math.min(25, lines.length);
     for (let i = 0; i < maxScanLines; i++) {
-      const l = lines[i].trim();
-      if (!l) continue;
+      const l = lines[i].replace(/\r$/, '');
+      if (!l.trim()) continue;
       
       let parts = l.split('\t');
       if (parts.length < 2) {
@@ -286,12 +286,13 @@ export default function InventoryList({
         hasHeader = true;
 
         const findIdx = (keywords: string[]) => {
-          return partsLower.findIndex(p => keywords.some(k => p === k || p.includes(k)));
+          const exact = partsLower.findIndex(p => keywords.includes(p));
+          return exact >= 0 ? exact : partsLower.findIndex(p => keywords.some(k => k.length > 2 && p.includes(k)));
         };
 
         const foundSku = findIdx(['sku id', 'sku', 'kode sku', 'kode barang', 'kode produk', 'kode', 'item code', 'id']);
         const foundName = findIdx(['sku name', 'nama sku', 'nama barang', 'nama produk', 'nama', 'item name', 'product name', 'produk', 'deskripsi']);
-        const foundExp = findIdx(['expired date', 'expired', 'tanggal expired', 'ed', 'exp', 'kadaluarsa', 'tanggal kadaluarsa', 'tgl expired', 'exp date']);
+        const foundExp = findIdx(['kedaluwarsa', 'expired date', 'expired', 'tanggal expired', 'ed', 'exp', 'kadaluarsa', 'tanggal kadaluarsa', 'tgl expired', 'exp date']);
         const foundLoc = findIdx(['location', 'lokasi', 'rak', 'rack', 'shelf', 'posisi', 'gudang', 'bin', 'zona', 'zone']);
         const foundQty = findIdx(['qty', 'quantity', 'jumlah', 'kuantitas', 'pcs', 'stok', 'stock', 'saldo', 'sisa', 'fisik']);
         const foundCtn = findIdx(['qty/ctn', 'ctn size', 'karton', 'isi karton', 'dus', 'per karton', 'qty ctn size', 'qty ctn']);
@@ -311,8 +312,8 @@ export default function InventoryList({
     }
 
     lines.forEach((line, lineIdx) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
+      const trimmed = line.replace(/\r$/, '');
+      if (!trimmed.trim()) return;
 
       // Skip title rows or header row
       if (hasHeader && lineIdx <= headerLineIdx) {
@@ -373,7 +374,9 @@ export default function InventoryList({
       const normSku = normalizeSkuKey(rawSkuId);
       const catMatch = catalogMap.get(normSku);
 
-      const qty = parseQtyVal(rawQtyStr);
+      const qtyText = rawQtyStr.trim();
+      const qty = /^[0-9]+$|^\d{1,3}(?:\.\d{3})+$|^\d{1,3}(?:,\d{3})+$/.test(qtyText)
+        ? Number(qtyText.replace(/[.,]/g, '')) : NaN;
       const expiredDate = parseDateVal(rawExpiredDate);
       const spec = getProductPackSizes(rawSkuId);
 
@@ -383,12 +386,13 @@ export default function InventoryList({
       const qtyCtnSize = parseQtyVal(rawCtnSize) || catMatch?.qtyCtnSize || spec.qtyCtnSize;
       const qtyInnerSize = parseQtyVal(rawInnerSize) || catMatch?.qtyInnerSize || spec.qtyInnerSize;
 
-      const isValid = !!rawSkuId && !isNaN(qty) && qty >= 0;
+      const isValid = !!rawSkuId && Number.isSafeInteger(qty) && qty >= 0;
       let error = '';
       if (!rawSkuId) error += 'Kode SKU kosong. ';
+      if (!Number.isSafeInteger(qty)) error += 'Qty lokasi harus berupa jumlah pcs bulat. ';
 
       result.push({
-        skuId: rawSkuId,
+        skuId: normSku,
         skuName: resolvePreferredSkuName(normSku, rawSkuName, getCatalogItemName(catMatch)),
         expiredDate: (expiredDate && expiredDate !== '-') ? expiredDate : 'No Expired',
         location: rawLocation || 'STAGE-01',
@@ -508,15 +512,22 @@ SKU-002\tProduk Contoh 2\t30/06/2028\tRAK-A02\t120\t12\t1`;
     }
   };
 
-  const executeImport = async (validRows: typeof parsedImportRows) => {
+  const executeImport = async (sourceRows: typeof parsedImportRows) => {
     if(!isAdmin||stockWriteLock.current)return;
+    const targetWarehouseId = selectedWarehouse && selectedWarehouse !== 'ALL' ? selectedWarehouse : 'WH-CENTRAL';
+    const groupedRows = new Map<string, (typeof sourceRows)[number]>();
+    for (const row of sourceRows) {
+      const id = getCanonicalStockId(row.skuId, row.expiredDate, row.location, targetWarehouseId);
+      const existing = groupedRows.get(id);
+      groupedRows.set(id, existing ? { ...existing, qty: existing.qty + row.qty } : row);
+    }
+    const validRows = [...groupedRows.values()];
     const total=validRows.reduce((sum,row)=>sum+row.qty,0);
     if(!window.confirm('Cabang '+getActiveBranch()+' · '+validRows.length+' baris lokasi · '+new Set(validRows.map(r=>r.skuId)).size+' SKU unik · '+total.toLocaleString('id-ID')+' pcs. Mode '+importMode+'. Lanjutkan impor?'))return;
     if(importMode==='replace'&&window.prompt('Ketik GANTI '+getActiveBranch()+' untuk mengganti seluruh stok cabang aktif.')!=='GANTI '+getActiveBranch())return;
     stockWriteLock.current=true;setStockWriteBusy(true);
     try {
     let nextStockState: StockItem[] = [];
-    const targetWarehouseId = selectedWarehouse && selectedWarehouse !== 'ALL' ? selectedWarehouse : 'WH-CENTRAL';
     const targetWarehouseName = warehouses.find(w => w.id === targetWarehouseId)?.name;
 
     if (importMode === 'replace') {
@@ -1500,7 +1511,7 @@ SKU-002\tProduk Contoh 2\t30/06/2028\tRAK-A02\t120\t12\t1`;
 
       {/* Main Stock Table */}
       <div className="bg-[#11141B] rounded-xl border border-slate-800/60 shadow-lg overflow-hidden">
-        <InventoryStockTable stock={paginatedStock} summaryStock={summaryStock} matchedStock={filteredStock} locked={lockedStockSummary} scopeLabel={selectedWarehouse === 'ALL' ? 'semua gudang di cabang aktif' : (warehouses.find(w => w.id.toUpperCase() === selectedWarehouse.toUpperCase())?.name || selectedWarehouse)} isAdmin={isAdmin}
+        <InventoryStockTable catalogMap={catalogMap} stock={paginatedStock} summaryStock={summaryStock} matchedStock={filteredStock} locked={lockedStockSummary} scopeLabel={selectedWarehouse === 'ALL' ? 'semua gudang di cabang aktif' : (warehouses.find(w => w.id.toUpperCase() === selectedWarehouse.toUpperCase())?.name || selectedWarehouse)} isAdmin={isAdmin}
           onHistory={item => {setSelectedHistorySkuId(item.skuId);setSelectedHistorySkuName(item.skuName);setIsHistoryModalOpen(true);setActiveHistoryTab('all');}}
           onPrint={handlePrintCard} onEdit={handleOpenEditModal}
           onDelete={item => {if(confirm(`Apakah Anda yakin ingin menghapus stok SKU ${item.skuId} di lokasi ${item.location}?`))onDeleteStockItem(item.id);}} />

@@ -27,6 +27,8 @@ export interface ShippingOrderData {
   customerPhone?: string;
   customerAddress?: string;
   batchNumber?: string;
+  boxNumber?: string;
+  isPackingInProgress?: boolean;
   courier?: string;
   trackingNumber?: string;
   timestamp?: string;
@@ -51,6 +53,7 @@ interface ShippingReceiptModalProps {
   order: ShippingOrderData | null;
   currentUser?: { fullName?: string; username?: string; role?: string } | null;
   autoPrint?: boolean;
+  onPrintDispatched?: () => void;
 }
 
 export default function ShippingReceiptModal({
@@ -58,13 +61,14 @@ export default function ShippingReceiptModal({
   onClose,
   order,
   currentUser,
-  autoPrint = false
+  autoPrint = false,
+  onPrintDispatched,
 }: ShippingReceiptModalProps) {
   const { t, language } = useLanguage();
   const senderBranch = order?.branchId || getActiveBranch();
   const [sender, setSender] = useState<{ branch: string; name: string; phone: string }>({
     branch: senderBranch,
-    name: 'TrueBlue WMS',
+    name: 'TKS WMS',
     phone: '-'
   });
   const [senderError, setSenderError] = useState('');
@@ -89,7 +93,7 @@ export default function ShippingReceiptModal({
         if (live && data) {
           setSender({
             branch: senderBranch,
-            name: data.sender_name?.trim() || 'TrueBlue WMS',
+            name: data.sender_name?.trim() || 'TKS WMS',
             phone: data.sender_phone?.trim() || '-'
           });
         }
@@ -97,7 +101,7 @@ export default function ShippingReceiptModal({
         if (live) {
           setSender({
             branch: senderBranch,
-            name: 'TrueBlue WMS',
+            name: 'TKS WMS',
             phone: '-'
           });
         }
@@ -246,7 +250,7 @@ export default function ShippingReceiptModal({
   // Plaintext Receipt for copying / downloading
   const generateReceiptText = () => {
     let text = `========================================\n`;
-    text += `LEMBAR 1: RESI PENGIRIMAN TRUEBLUE WMS\n`;
+    text += `LEMBAR 1: RESI PENGIRIMAN TKS WMS\n`;
     text += `----------------------------------------\n`;
     text += `Dear      : ${resolvedCustomer}\n`;
     text += `Order id  : ${resolvedOrderId}\n\n`;
@@ -262,6 +266,7 @@ export default function ShippingReceiptModal({
       text += `LEMBAR 2: DESKRIPSI ISI PAKET (PACKING SLIP)\n`;
       text += `----------------------------------------\n`;
       text += `Order ID  : ${resolvedOrderId}\n`;
+      if (order.boxNumber) text += `No Box    : ${order.boxNumber}\n`;
       text += `Penerima  : ${resolvedCustomer} (${resolvedPhone})\n`;
       text += `Waktu     : ${formattedDate}\n`;
       text += `Petugas   : Input: ${order.inputByName || 'Admin'} | Picker: ${order.pickerName || '-'} | Packer: ${order.packerName || '-'}\n`;
@@ -330,6 +335,7 @@ export default function ShippingReceiptModal({
       const frameDoc = printFrame.contentWindow?.document;
       if (!frameDoc) {
         window.print();
+        onPrintDispatched?.();
         return;
       }
 
@@ -345,7 +351,7 @@ export default function ShippingReceiptModal({
         <!DOCTYPE html>
         <html>
         <head>
-          <title>Cetak Resi TRUEBLUE WMS - ${resolvedOrderId}</title>
+          <title>Cetak Resi TKS WMS - ${resolvedOrderId}</title>
           <style>
             @page {
               size: 4in 6in;
@@ -458,6 +464,7 @@ export default function ShippingReceiptModal({
       setTimeout(() => {
         printFrame.contentWindow?.focus();
         printFrame.contentWindow?.print();
+        onPrintDispatched?.();
         setTimeout(() => {
           printFrame.remove();
         }, 2000);
@@ -466,6 +473,7 @@ export default function ShippingReceiptModal({
     } catch (e) {
       console.warn('Fallback standard window.print due to:', e);
       window.print();
+      onPrintDispatched?.();
     }
   };
 
@@ -481,7 +489,7 @@ export default function ShippingReceiptModal({
             </div>
             <div>
               <h3 className="font-extrabold text-white text-sm uppercase tracking-wider flex items-center gap-2 flex-wrap">
-                <span>Cetak Label Resi TRUEBLUE WMS</span>
+                <span>Cetak Label Resi TKS WMS</span>
                 {autoCloseSeconds !== null && (
                   <span className="text-[10px] bg-rose-500/15 text-rose-300 border border-rose-500/25 px-2 py-0.5 rounded-full font-bold animate-pulse">
                     Auto-tutup dalam {autoCloseSeconds}s
@@ -664,6 +672,9 @@ export default function ShippingReceiptModal({
               </div>
 
               <div id="receipt-page-1" className="shipping-receipt-page print-page-wrapper bg-white text-black rounded-2xl p-3 sm:p-4 shadow-md font-sans text-xs flex flex-col justify-between max-w-[420px] mx-auto border-2 border-black">
+                {order.boxNumber && <div className="mb-2 border-2 border-black px-2 py-1 text-center text-sm font-bold">
+                  NO BOX {order.boxNumber}
+                </div>}
                 {/* 1. TOP BARCODE OF ORDER ID */}
                 <div className="flex flex-col items-center justify-center pt-1 pb-2 border-b border-black">
                   <svg ref={barcodeSvgRef} className="max-w-full h-auto"></svg>
@@ -771,7 +782,7 @@ export default function ShippingReceiptModal({
                         {formattedDate}
                       </span>
                       <span className="text-[8px] font-mono text-neutral-500">
-                        WMS PACKING VERIFIED
+                        {order.isPackingInProgress ? 'ISI BOX TERCATAT' : 'WMS PACKING VERIFIED'}
                       </span>
                     </div>
                   </div>
@@ -790,6 +801,7 @@ export default function ShippingReceiptModal({
                       </div>
                     </div>
 
+                    {order.boxNumber && <div className="text-sm font-bold text-black">NO BOX {order.boxNumber}</div>}
                     {order.noPo && (
                       <div className="pt-0.5 border-t border-neutral-200 text-[9px]">
                         <span className="text-neutral-500">No. PO / Ref: </span>

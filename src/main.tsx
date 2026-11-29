@@ -1,8 +1,12 @@
 import React, { Component, ReactNode, StrictMode, Suspense } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
+import InvitePassword from './components/InvitePassword';
 import { LanguageProvider } from './i18n/LanguageContext';
+import { applyDocumentBranding } from './platform/brand';
 import './index.css';
+
+applyDocumentBranding();
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -82,12 +86,15 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   }
 }
 
+const authFragment = new URLSearchParams(window.location.hash.slice(1));
+const inviteToken = ['invite', 'recovery'].includes(authFragment.get('type') ?? '') ? authFragment.get('access_token') : null;
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>
       <LanguageProvider>
         <Suspense fallback={<div className="min-h-screen bg-[#0A0C10] text-emerald-400 flex items-center justify-center text-sm font-semibold">Memuat modul WMS...</div>}>
-          <App />
+          {inviteToken ? <InvitePassword inviteToken={inviteToken} /> : <App />}
         </Suspense>
       </LanguageProvider>
     </ErrorBoundary>

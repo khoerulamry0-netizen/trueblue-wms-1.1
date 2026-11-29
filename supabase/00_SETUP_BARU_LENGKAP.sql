@@ -4909,9 +4909,1206 @@ $$;
 revoke all on function public.marketplace_order_webhook(jsonb, text) from public, anon;
 grant execute on function public.marketplace_order_webhook(jsonb, text) to authenticated;
 
--- Shipping Manifest dan Marketplace Webhook sudah dipensiunkan.
--- Drop ulang di akhir setup untuk memastikan database baru tidak menyisakan fitur tersebut.
-drop function if exists public.commit_shipping_manifest(uuid, text, text[], jsonb, text);
-drop function if exists public.marketplace_order_webhook(jsonb, text);
-drop table if exists public.shipping_manifests cascade;
+
+-- 20261128000000_restore_manifest_and_webhook.sql
+create table if not exists public.shipping_manifests (
+  manifest_id text primary key,
+  branch_id text not null references public.branches(id) on delete cascade,
+  warehouse_id text not null default 'WH-CENTRAL',
+  warehouse_name text not null default '',
+  order_type text not null check (order_type in ('B2B', 'ONLINE')),
+  courier_name text not null,
+  sender_name text not null default '',
+  driver_name text,
+  driver_phone text,
+  vehicle_plate text,
+  handed_over_by text not null,
+  handed_over_by_id uuid references auth.users(id) on delete set null,
+  handed_over_at timestamptz not null default now(),
+  total_orders integer not null default 0 check (total_orders >= 0),
+  total_qty_pcs numeric not null default 0 check (total_qty_pcs >= 0),
+  order_references jsonb not null default '[]'::jsonb,
+  notes text,
+  status text not null default 'ACTIVE' check (status in ('ACTIVE', 'CANCELLED')),
+  cancelled_at timestamptz,
+  cancelled_by uuid references auth.users(id) on delete set null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists shipping_manifests_branch_created_idx
+  on public.shipping_manifests (branch_id, created_at desc);
+
+create index if not exists shipping_manifests_handed_over_by_id_idx
+  on public.shipping_manifests (handed_over_by_id);
+
+create index if not exists shipping_manifests_cancelled_by_id_idx
+  on public.shipping_manifests (cancelled_by);
+
+alter table public.shipping_manifests enable row level security;
+revoke all on public.shipping_manifests from public, anon;
+grant select on public.shipping_manifests to authenticated;
+
+drop policy if exists shipping_manifests_read on public.shipping_manifests;
+create policy shipping_manifests_read
+  on public.shipping_manifests
+  for select
+  to authenticated
+  using (
+    (select wms_private.can_access_branch(branch_id))
+    and (select public.wms_current_role()) in ('Administrator', 'Admin', 'Shipping', 'Viewer')
+  );
+
+-- Save or update branch including operation_type ('B2B', 'ONLINE', 'HYBRID')
+create or replace function public.commit_shipping_manifest(
+  p_request_id uuid,
+  p_branch_id text,
+  p_order_refs text[],
+  p_manifest jsonb default '{}'::jsonb,
+  p_action text default 'create'
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_role text;
+  v_actor text;
+  v_action text;
+  v_branch_op text;
+  v_req wms_private.write_requests%rowtype;
+  v_body jsonb;
+  v_refs text[];
+  v_manifest_id text;
+  v_order_types text[];
+  v_order_type text;
+  v_handed_over_at timestamptz;
+  v_now_iso text;
+  v_matched_count integer := 0;
+  v_updated_count integer := 0;
+  v_total_qty numeric := 0;
+  v_existing_manifest public.shipping_manifests%rowtype;
+  v_ref text;
+  v_result jsonb;
+begin
+  v_role := public.wms_current_role();
+  if auth.uid() is null or v_role not in ('Administrator', 'Admin', 'Shipping') or not wms_private.can_access_branch(p_branch_id) then
+    raise exception 'Akses Shipping & Manifest ditolak untuk pengguna atau cabang ini.';
+  end if;
+
+  if p_request_id is null then
+    raise exception 'Request ID transaksi wajib diisi.';
+  end if;
+
+  v_action := lower(trim(coalesce(nullif(p_action, ''), 'create')));
+  if v_action not in ('create', 'cancel') then
+    raise exception 'Aksi manifest harus create atau cancel.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtextextended('write:' || p_request_id::text, 0));
+  perform pg_advisory_xact_lock(hashtextextended('write-branch:' || p_branch_id, 0));
+
+  v_body := jsonb_build_object(
+    'action', v_action,
+    'refs', coalesce(to_jsonb(p_order_refs), '[]'::jsonb),
+    'manifest', coalesce(p_manifest, '{}'::jsonb)
+  );
+
+  select * into v_req from wms_private.write_requests where id = p_request_id;
+  if found then
+    if v_req.actor_id <> auth.uid() or v_req.branch_id <> p_branch_id or v_req.body is distinct from v_body then
+      raise exception 'ID transaksi manifest sudah digunakan untuk permintaan lain.';
+    end if;
+    return v_req.result;
+  end if;
+
+  select coalesce(nullif(full_name, ''), email) into v_actor
+  from public.profiles where id = auth.uid();
+  v_actor := coalesce(nullif(trim(coalesce(p_manifest->>'handedOverBy', '')), ''), v_actor, 'Petugas Shipping');
+
+  select coalesce(operation_type, 'HYBRID') into v_branch_op
+  from public.branches where id = p_branch_id;
+  v_branch_op := coalesce(v_branch_op, 'HYBRID');
+
+  v_manifest_id := trim(coalesce(p_manifest->>'manifestId', p_manifest->>'manifest_id', ''));
+
+  select coalesce(array_agg(distinct upper(trim(r))), array[]::text[])
+  into v_refs
+  from unnest(coalesce(p_order_refs, array[]::text[])) as r
+  where trim(coalesce(r, '')) <> '';
+
+  if v_action = 'cancel' then
+    if v_manifest_id = '' and coalesce(array_length(v_refs, 1), 0) = 0 then
+      raise exception 'Referensi manifest atau order untuk pembatalan tidak ditemukan.';
+    end if;
+
+    if v_manifest_id <> '' then
+      select * into v_existing_manifest
+      from public.shipping_manifests
+      where manifest_id = v_manifest_id and branch_id = p_branch_id
+      for update;
+
+      if found then
+        update public.shipping_manifests
+        set status = 'CANCELLED',
+            cancelled_at = now(),
+            cancelled_by = auth.uid()
+        where manifest_id = v_manifest_id and branch_id = p_branch_id;
+
+        if coalesce(array_length(v_refs, 1), 0) = 0 then
+          select coalesce(array_agg(distinct upper(trim(val))), array[]::text[])
+          into v_refs
+          from jsonb_array_elements_text(coalesce(v_existing_manifest.order_references, '[]'::jsonb)) as val
+          where trim(coalesce(val, '')) <> '';
+        end if;
+      end if;
+    end if;
+
+    perform set_config('wms.operation_id', p_request_id::text, true);
+    perform set_config('wms.operation_type', 'SHIPPING_MANIFEST_CANCEL', true);
+    perform set_config('wms.reason', 'Pembatalan manifest ekspedisi ' || coalesce(nullif(v_manifest_id, ''), '-'), true);
+
+    with locked as (
+      select d.document_id, d.payload
+      from public.wms_documents d
+      where d.branch_id = p_branch_id
+        and d.collection_name = 'orders'
+        and (
+          (v_manifest_id <> '' and d.payload->>'manifestId' = v_manifest_id)
+          or (
+            coalesce(array_length(v_refs, 1), 0) > 0
+            and (
+              upper(trim(coalesce(d.payload->>'referenceNumber', ''))) = any(v_refs)
+              or upper(trim(coalesce(d.payload->>'orderNumber', ''))) = any(v_refs)
+              or upper(trim(d.document_id)) = any(v_refs)
+            )
+          )
+        )
+      order by d.document_id
+      for update
+    ),
+    updated as (
+      update public.wms_documents d
+      set payload = (d.payload - 'shippedAt' - 'shippedBy' - 'manifestId') || jsonb_build_object('shipped', false)
+      from locked l
+      where d.branch_id = p_branch_id
+        and d.collection_name = 'orders'
+        and d.document_id = l.document_id
+      returning 1
+    )
+    select count(*) into v_updated_count from updated;
+
+    v_result := jsonb_build_object(
+      'success', true,
+      'action', 'cancel',
+      'manifestId', nullif(v_manifest_id, ''),
+      'updatedCount', v_updated_count
+    );
+
+    insert into wms_private.write_requests (id, actor_id, branch_id, body, result)
+    values (p_request_id, auth.uid(), p_branch_id, v_body, v_result);
+
+    return v_result;
+  end if;
+
+  -- Action: create
+  if coalesce(array_length(v_refs, 1), 0) = 0 then
+    raise exception 'Pilih minimal 1 order untuk dibuatkan manifest pengiriman.';
+  end if;
+  if v_manifest_id = '' then
+    raise exception 'Nomor Manifest (manifestId) wajib diisi.';
+  end if;
+
+  -- Lock candidate order rows consistently before validating
+  perform 1
+  from public.wms_documents d
+  where d.branch_id = p_branch_id
+    and d.collection_name = 'orders'
+    and (
+      upper(trim(coalesce(d.payload->>'referenceNumber', ''))) = any(v_refs)
+      or upper(trim(coalesce(d.payload->>'orderNumber', ''))) = any(v_refs)
+      or upper(trim(d.document_id)) = any(v_refs)
+    )
+  order by d.document_id
+  for update;
+
+  -- Ensure every submitted reference actually exists in branch orders
+  foreach v_ref in array v_refs loop
+    if not exists (
+      select 1
+      from public.wms_documents d
+      where d.branch_id = p_branch_id
+        and d.collection_name = 'orders'
+        and (
+          upper(trim(coalesce(d.payload->>'referenceNumber', ''))) = v_ref
+          or upper(trim(coalesce(d.payload->>'orderNumber', ''))) = v_ref
+          or upper(trim(d.document_id)) = v_ref
+        )
+    ) then
+      raise exception 'Referensi order % tidak ditemukan di cabang %.', v_ref, p_branch_id;
+    end if;
+  end loop;
+
+  if exists (
+    select 1
+    from public.wms_documents d
+    where d.branch_id = p_branch_id
+      and d.collection_name = 'orders'
+      and (
+        upper(trim(coalesce(d.payload->>'referenceNumber', ''))) = any(v_refs)
+        or upper(trim(coalesce(d.payload->>'orderNumber', ''))) = any(v_refs)
+        or upper(trim(d.document_id)) = any(v_refs)
+      )
+      and coalesce(d.payload->>'status', 'Pending') <> 'Completed'
+  ) then
+    raise exception 'Semua order pada manifest harus berstatus Completed (selesai packing).';
+  end if;
+
+  if exists (
+    select 1
+    from public.wms_documents d
+    where d.branch_id = p_branch_id
+      and d.collection_name = 'orders'
+      and (
+        upper(trim(coalesce(d.payload->>'referenceNumber', ''))) = any(v_refs)
+        or upper(trim(coalesce(d.payload->>'orderNumber', ''))) = any(v_refs)
+        or upper(trim(d.document_id)) = any(v_refs)
+      )
+      and coalesce((d.payload->>'shipped')::boolean, false) = true
+  ) then
+    raise exception 'Ada order yang sudah tercatat terkirim pada manifest lain (double shipping diblokir).';
+  end if;
+
+  if exists (
+    select 1
+    from public.wms_documents d
+    where d.branch_id = p_branch_id
+      and d.collection_name = 'orders'
+      and (
+        upper(trim(coalesce(d.payload->>'referenceNumber', ''))) = any(v_refs)
+        or upper(trim(coalesce(d.payload->>'orderNumber', ''))) = any(v_refs)
+        or upper(trim(d.document_id)) = any(v_refs)
+      )
+      and upper(trim(coalesce(d.payload->>'orderType', d.payload->>'order_type', 'UNASSIGNED'))) not in ('B2B', 'ONLINE')
+  ) then
+    raise exception 'Order UNASSIGNED tidak boleh masuk manifest. Minta Admin mengklasifikasikan order terlebih dahulu.';
+  end if;
+
+  select array_agg(distinct upper(trim(coalesce(d.payload->>'orderType', d.payload->>'order_type', '')))),
+         count(*),
+         coalesce(sum((d.payload->>'qty')::numeric), 0)
+  into v_order_types, v_matched_count, v_total_qty
+  from public.wms_documents d
+  where d.branch_id = p_branch_id
+    and d.collection_name = 'orders'
+    and (
+      upper(trim(coalesce(d.payload->>'referenceNumber', ''))) = any(v_refs)
+      or upper(trim(coalesce(d.payload->>'orderNumber', ''))) = any(v_refs)
+      or upper(trim(d.document_id)) = any(v_refs)
+    );
+
+  if coalesce(array_length(v_order_types, 1), 0) > 1 then
+    raise exception 'Manifest B2B dan Manifest Online harus dibuat terpisah dan tidak boleh digabung dalam satu dokumen.';
+  end if;
+
+  v_order_type := v_order_types[1];
+  if v_order_type not in ('B2B', 'ONLINE') then
+    raise exception 'Jenis order manifest tidak valid.';
+  end if;
+
+  if v_branch_op <> 'HYBRID' and v_branch_op <> v_order_type then
+    raise exception 'Cabang bertipe % tidak mengizinkan manifest order %.', v_branch_op, v_order_type;
+  end if;
+
+  v_handed_over_at := coalesce(
+    nullif(p_manifest->>'handedOverAt', '')::timestamptz,
+    now()
+  );
+  v_now_iso := to_char(v_handed_over_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+
+  insert into public.shipping_manifests (
+    manifest_id,
+    branch_id,
+    warehouse_id,
+    warehouse_name,
+    order_type,
+    courier_name,
+    sender_name,
+    driver_name,
+    driver_phone,
+    vehicle_plate,
+    handed_over_by,
+    handed_over_by_id,
+    handed_over_at,
+    total_orders,
+    total_qty_pcs,
+    order_references,
+    notes,
+    status
+  ) values (
+    v_manifest_id,
+    p_branch_id,
+    coalesce(nullif(trim(p_manifest->>'warehouseId'), ''), 'WH-CENTRAL'),
+    coalesce(trim(p_manifest->>'warehouseName'), ''),
+    v_order_type,
+    coalesce(nullif(trim(p_manifest->>'courierName'), ''), 'EKSPEDISI'),
+    coalesce(trim(p_manifest->>'senderName'), ''),
+    nullif(trim(coalesce(p_manifest->>'driverName', '')), ''),
+    nullif(trim(coalesce(p_manifest->>'driverPhone', '')), ''),
+    nullif(upper(trim(coalesce(p_manifest->>'vehiclePlate', ''))), ''),
+    v_actor,
+    auth.uid(),
+    v_handed_over_at,
+    coalesce((p_manifest->>'totalOrders')::integer, array_length(v_refs, 1), 0),
+    coalesce((p_manifest->>'totalQtyPcs')::numeric, v_total_qty, 0),
+    to_jsonb(v_refs),
+    nullif(trim(coalesce(p_manifest->>'notes', '')), ''),
+    'ACTIVE'
+  )
+  on conflict (manifest_id) do nothing;
+
+  perform set_config('wms.operation_id', p_request_id::text, true);
+  perform set_config('wms.operation_type', 'SHIPPING_MANIFEST', true);
+  perform set_config('wms.reason', 'Serah terima ekspedisi ' || v_manifest_id || ' (' || v_order_type || ')', true);
+
+  with updated as (
+    update public.wms_documents d
+    set payload = d.payload || jsonb_build_object(
+      'shipped', true,
+      'shippedAt', v_now_iso,
+      'shippedBy', v_actor,
+      'manifestId', v_manifest_id
+    )
+    where d.branch_id = p_branch_id
+      and d.collection_name = 'orders'
+      and (
+        upper(trim(coalesce(d.payload->>'referenceNumber', ''))) = any(v_refs)
+        or upper(trim(coalesce(d.payload->>'orderNumber', ''))) = any(v_refs)
+        or upper(trim(d.document_id)) = any(v_refs)
+      )
+    returning 1
+  )
+  select count(*) into v_updated_count from updated;
+
+  v_result := jsonb_build_object(
+    'success', true,
+    'action', 'create',
+    'manifestId', v_manifest_id,
+    'orderType', v_order_type,
+    'updatedCount', v_updated_count
+  );
+
+  insert into wms_private.write_requests (id, actor_id, branch_id, body, result)
+  values (p_request_id, auth.uid(), p_branch_id, v_body, v_result);
+
+  return v_result;
+end;
+$$;
+
+revoke all on function public.commit_shipping_manifest(uuid, text, text[], jsonb, text) from public, anon;
+grant execute on function public.commit_shipping_manifest(uuid, text, text[], jsonb, text) to authenticated;
+
+-- Admin-only order classification RPC (assigns B2B or ONLINE without touching stock or workflow state)
+create or replace function public.assign_order_types(
+  p_request_id uuid,
+  p_branch_id text,
+  p_assignments jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_role text;
+  v_actor text;
+  v_req wms_private.write_requests%rowtype;
+  v_item jsonb;
+  v_doc_id text;
+  v_ref text;
+  v_type text;
+  v_updated_count integer := 0;
+  v_now_iso text;
+  v_result jsonb;
+begin
+  v_role := public.wms_current_role();
+  if auth.uid() is null or v_role not in ('Administrator', 'Admin') or not wms_private.can_access_branch(p_branch_id) then
+    raise exception 'Hanya Admin atau Administrator cabang yang dapat mengklasifikasikan order.';
+  end if;
+
+  if p_request_id is null or jsonb_typeof(p_assignments) is distinct from 'array' or jsonb_array_length(p_assignments) not between 1 and 2000 then
+    raise exception 'Daftar klasifikasi order harus berisi 1â€“2000 entri.';
+  end if;
+
+  perform pg_advisory_xact_lock(hashtextextended('write:' || p_request_id::text, 0));
+  perform pg_advisory_xact_lock(hashtextextended('write-branch:' || p_branch_id, 0));
+
+  select * into v_req from wms_private.write_requests where id = p_request_id;
+  if found then
+    if v_req.actor_id <> auth.uid() or v_req.branch_id <> p_branch_id or v_req.body is distinct from p_assignments then
+      raise exception 'ID permintaan klasifikasi sudah digunakan.';
+    end if;
+    return v_req.result;
+  end if;
+
+  select coalesce(nullif(full_name, ''), email) into v_actor
+  from public.profiles where id = auth.uid();
+  v_actor := coalesce(v_actor, 'Admin WMS');
+  v_now_iso := to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+
+  perform set_config('wms.operation_id', p_request_id::text, true);
+  perform set_config('wms.operation_type', 'ORDER_TYPE_ASSIGNMENT', true);
+  perform set_config('wms.reason', 'Klasifikasi jenis order (B2B/ONLINE) oleh Admin', true);
+
+  for v_item in select value from jsonb_array_elements(p_assignments) loop
+    v_doc_id := trim(coalesce(v_item->>'document_id', v_item->>'id', ''));
+    v_ref := upper(trim(coalesce(v_item->>'referenceNumber', v_item->>'reference_number', '')));
+    v_type := upper(trim(coalesce(v_item->>'order_type', v_item->>'orderType', '')));
+
+    if v_type not in ('B2B', 'ONLINE') then
+      raise exception 'Nilai klasifikasi order harus B2B atau ONLINE.';
+    end if;
+    if v_doc_id = '' and v_ref = '' then
+      raise exception 'Setiap baris klasifikasi wajib menyertakan document_id atau referenceNumber.';
+    end if;
+
+    with target_rows as (
+      select d.document_id, d.payload
+      from public.wms_documents d
+      where d.branch_id = p_branch_id
+        and d.collection_name = 'orders'
+        and coalesce(d.payload->>'status', 'Pending') <> 'Cancelled'
+        and (
+          (v_doc_id <> '' and d.document_id = v_doc_id)
+          or (v_ref <> '' and upper(trim(coalesce(d.payload->>'referenceNumber', d.payload->>'orderNumber', ''))) = v_ref)
+        )
+      order by d.document_id
+      for update
+    ),
+    updated as (
+      update public.wms_documents d
+      set payload = d.payload || jsonb_build_object(
+        'orderType', v_type,
+        'orderTypeAssignedAt', v_now_iso,
+        'orderTypeAssignedBy', v_actor
+      )
+      from target_rows t
+      where d.branch_id = p_branch_id
+        and d.collection_name = 'orders'
+        and d.document_id = t.document_id
+      returning 1
+    )
+    select v_updated_count + count(*) into v_updated_count from updated;
+  end loop;
+
+  v_result := jsonb_build_object('success', true, 'updatedCount', v_updated_count);
+
+  insert into wms_private.write_requests (id, actor_id, branch_id, body, result)
+  values (p_request_id, auth.uid(), p_branch_id, p_assignments, v_result);
+
+  return v_result;
+end;
+$$;
+
+revoke all on function public.assign_order_types(uuid, text, jsonb) from public, anon;
+grant execute on function public.assign_order_types(uuid, text, jsonb) to authenticated;
+
+-- Admin user management SQL RPC fallback (used when Edge Function is unavailable)
+create or replace function public.marketplace_order_webhook(
+  payload jsonb,
+  p_secret text default 'TRUEBLUE_WEBHOOK_2026'
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_branch_id text;
+  v_warehouse_id text;
+  v_branch_op text;
+  v_order_number text;
+  v_customer_name text;
+  v_no_po text;
+  v_source text;
+  v_explicit_type text;
+  v_order_type text;
+  v_configured_secret text;
+  v_items jsonb;
+  v_item jsonb;
+  v_sku text;
+  v_need_num numeric;
+  v_stock record;
+  v_reserved numeric;
+  v_free integer;
+  v_need integer;
+  v_take integer;
+  v_import_items jsonb := '[]'::jsonb;
+  v_req_id uuid := gen_random_uuid();
+  v_idx integer := 0;
+  v_now_iso text;
+  v_actor text;
+begin
+  if auth.uid() is null or not public.wms_is_admin() then
+    raise exception 'Webhook simulator hanya dapat dijalankan oleh Admin atau Administrator yang login.';
+  end if;
+
+  if jsonb_typeof(payload) is distinct from 'object' then
+    raise exception 'Payload webhook harus berupa JSON object.';
+  end if;
+
+  v_branch_id := upper(trim(coalesce(nullif(payload->>'branchId', ''), nullif(payload->>'branch_id', ''), 'CENTER')));
+  if not wms_private.can_access_branch(v_branch_id) then
+    raise exception 'Akses cabang % ditolak untuk webhook.', v_branch_id;
+  end if;
+
+  select d.payload->>'secretKey' into v_configured_secret
+  from public.wms_documents d
+  where d.branch_id = v_branch_id
+    and d.collection_name = 'settings'
+    and d.document_id = 'marketplace_webhook_config'
+  limit 1;
+
+  v_configured_secret := coalesce(nullif(trim(coalesce(v_configured_secret, '')), ''), 'TRUEBLUE_WEBHOOK_2026');
+  if trim(coalesce(p_secret, '')) is distinct from v_configured_secret then
+    raise exception 'Secret key webhook tidak cocok.';
+  end if;
+
+  select coalesce(operation_type, 'HYBRID') into v_branch_op
+  from public.branches where id = v_branch_id;
+  if not found then
+    raise exception 'Cabang % tidak ditemukan.', v_branch_id;
+  end if;
+
+  v_warehouse_id := upper(trim(coalesce(nullif(payload->>'warehouseId', ''), nullif(payload->>'warehouse_id', ''), 'WH-CENTRAL')));
+  v_order_number := left(trim(coalesce(payload->>'orderNumber', payload->>'order_sn', '')), 128);
+  v_customer_name := left(trim(coalesce(nullif(payload->>'customerName', ''), nullif(payload->>'buyer', ''), 'Marketplace Buyer')), 200);
+  v_no_po := left(trim(coalesce(payload->>'noPo', '')), 128);
+
+  if length(v_order_number) not between 1 and 128 then
+    raise exception 'orderNumber wajib diisi (1â€“128 karakter).';
+  end if;
+
+  v_source := upper(regexp_replace(trim(coalesce(
+    payload->>'orderSource',
+    payload->>'order_source',
+    payload->>'marketplace',
+    payload->>'platform',
+    payload->>'source',
+    ''
+  )), '\s+', '_', 'g'));
+
+  v_explicit_type := upper(trim(coalesce(payload->>'orderType', payload->>'order_type', '')));
+  if v_explicit_type in ('B2B', 'ONLINE') then
+    v_order_type := v_explicit_type;
+  elsif v_source in ('SHOPEE', 'TIKTOK', 'TIKTOK_SHOP', 'TOKOPEDIA', 'LAZADA', 'BLIBLI', 'MABANG', 'JUBELIO') then
+    v_order_type := 'ONLINE';
+  else
+    v_order_type := 'UNASSIGNED';
+  end if;
+
+  if v_order_type in ('B2B', 'ONLINE') and v_branch_op <> 'HYBRID' and v_branch_op <> v_order_type then
+    raise exception 'Order bertipe % tidak diizinkan masuk ke cabang bertipe %.', v_order_type, v_branch_op;
+  end if;
+
+  v_items := coalesce(payload->'items', '[]'::jsonb);
+  if jsonb_typeof(v_items) is distinct from 'array' or jsonb_array_length(v_items) = 0 then
+    raise exception 'Payload webhook wajib menyertakan minimal 1 item SKU.';
+  end if;
+
+  v_now_iso := to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+  select coalesce(nullif(full_name, ''), email) into v_actor from public.profiles where id = auth.uid();
+
+  perform pg_advisory_xact_lock(hashtextextended('write-branch:' || v_branch_id, 0));
+
+  for v_item in select value from jsonb_array_elements(v_items) loop
+    v_sku := upper(trim(coalesce(v_item->>'skuId', v_item->>'sku', '')));
+    v_need_num := coalesce((v_item->>'qty')::numeric, 0);
+    if v_sku = '' or v_need_num <= 0 or floor(v_need_num) <> v_need_num then
+      raise exception 'Item webhook wajib memiliki skuId dan qty bilangan bulat > 0.';
+    end if;
+    v_need := v_need_num::integer;
+
+    for v_stock in
+      select
+        d.payload->>'skuId' as sku_id,
+        coalesce(nullif(d.payload->>'skuName', ''), d.payload->>'skuId') as sku_name,
+        d.payload->>'location' as location,
+        coalesce(nullif(d.payload->>'expiredDate', ''), 'No Expired') as expired_date,
+        (d.payload->>'qty')::numeric as qty
+      from public.wms_documents d
+      where d.branch_id = v_branch_id
+        and d.collection_name = 'stock'
+        and left(d.document_id, 7) <> 'SYSTEM_'
+        and upper(trim(d.payload->>'skuId')) = v_sku
+        and coalesce(d.payload->>'warehouseId', 'WH-CENTRAL') = v_warehouse_id
+        and (d.payload->>'qty')::numeric > 0
+        and wms_private.stock_pickable(d.payload)
+      order by
+        case when coalesce(d.payload->>'expiredDate', 'No Expired') in ('No Expired', '--', '-') then 1 else 0 end,
+        d.payload->>'expiredDate',
+        d.document_id
+    loop
+      exit when v_need <= 0;
+
+      select coalesce(sum((o.payload->>'qty')::numeric), 0) into v_reserved
+      from public.wms_documents o
+      where o.branch_id = v_branch_id
+        and o.collection_name = 'orders'
+        and coalesce(o.payload->>'status', 'Pending') = 'Pending'
+        and coalesce((o.payload->>'stockDeducted')::boolean, false) = false
+        and coalesce(o.payload->>'warehouseId', 'WH-CENTRAL') = v_warehouse_id
+        and upper(trim(o.payload->>'skuId')) = upper(trim(v_stock.sku_id))
+        and upper(trim(o.payload->>'location')) = upper(trim(v_stock.location))
+        and coalesce(nullif(o.payload->>'expiredDate', ''), 'No Expired') = v_stock.expired_date;
+
+      v_free := greatest(0, floor(v_stock.qty - v_reserved))::integer;
+      if v_free <= 0 then
+        continue;
+      end if;
+
+      v_take := least(v_need, v_free);
+      v_import_items := v_import_items || jsonb_build_array(jsonb_build_object(
+        'id', 'IMP_' || replace(v_req_id::text, '-', '') || '_' || v_idx::text,
+        'orderNumber', v_order_number,
+        'referenceNumber', v_order_number,
+        'customerName', v_customer_name,
+        'noPo', v_no_po,
+        'batchNumber', coalesce(nullif(trim(payload->>'batchNumber'), ''), 'WEBHOOK-' || to_char(now(), 'YYYYMMDD')),
+        'skuId', v_stock.sku_id,
+        'skuName', v_stock.sku_name,
+        'location', v_stock.location,
+        'expiredDate', v_stock.expired_date,
+        'qty', v_take,
+        'warehouseId', v_warehouse_id,
+        'status', 'Pending',
+        'stockDeducted', false,
+        'picked', false,
+        'scanned', false,
+        'timestamp', v_now_iso,
+        'orderType', v_order_type,
+        'orderSource', coalesce(nullif(v_source, ''), 'WEBHOOK_UNKNOWN')
+      ));
+      v_idx := v_idx + 1;
+      v_need := v_need - v_take;
+    end loop;
+
+    if v_need > 0 then
+      raise exception 'Stok pickable SKU % di cabang % (%) tidak mencukupi (kurang % pcs).', v_sku, v_branch_id, v_warehouse_id, v_need;
+    end if;
+  end loop;
+
+  perform wms_private.import_wms_orders(v_req_id, v_branch_id, v_warehouse_id, v_import_items);
+
+  return jsonb_build_object(
+    'success', true,
+    'requestId', v_req_id,
+    'orderNumber', v_order_number,
+    'orderType', v_order_type,
+    'orderSource', coalesce(nullif(v_source, ''), 'WEBHOOK_UNKNOWN'),
+    'allocatedRows', v_idx,
+    'actor', coalesce(v_actor, 'Admin WMS')
+  );
+end;
+$$;
+
+revoke all on function public.marketplace_order_webhook(jsonb, text) from public, anon;
+grant execute on function public.marketplace_order_webhook(jsonb, text) to authenticated;
+
+
+
+-- 20261128123251_stock_count_operator.sql
+begin;
+
+alter table public.profiles drop constraint profiles_role_check;
+alter table public.profiles add constraint profiles_role_check
+  check (role in ('Administrator', 'Admin', 'Picker', 'Packer', 'Shipping', 'Viewer', 'Operator Opname'));
+
+do $$
+declare definition text := pg_get_functiondef('public.admin_manage_user(jsonb)'::regprocedure);
+begin
+  if strpos(definition, $roles$'Shipping', 'Viewer'$roles$) = 0 then
+    raise exception 'Daftar peran admin_manage_user tidak sesuai';
+  end if;
+  execute replace(definition, $roles$'Shipping', 'Viewer'$roles$, $roles$'Shipping', 'Viewer', 'Operator Opname'$roles$);
+end;
+$$;
+
+create policy documents_stock_count_operator_read
+on public.wms_documents as restrictive for select to authenticated
+using (
+  (select public.wms_current_role()) is distinct from 'Operator Opname'
+  or collection_name in ('stock', 'warehouses', 'catalog')
+  or (collection_name = 'audits' and payload->>'countOperatorId' = (select auth.uid())::text)
+);
+
+create function public.submit_operator_stock_count(p_branch text, p_records jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  actor public.profiles%rowtype;
+  record jsonb;
+  count_data jsonb;
+  source public.wms_documents%rowtype;
+  physical_qty bigint;
+begin
+  select * into actor from public.profiles where id = auth.uid() and is_active;
+  if not found or actor.role <> 'Operator Opname' or actor.branch_id is distinct from p_branch then
+    raise exception 'Akses kirim hasil opname ditolak';
+  end if;
+  if jsonb_typeof(p_records) is distinct from 'array' then raise exception 'Format hasil opname tidak valid'; end if;
+  if jsonb_array_length(p_records) not between 1 and 20000 then raise exception 'Jumlah baris opname tidak valid'; end if;
+
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('write-branch:' || p_branch, 0));
+  for record in select value from jsonb_array_elements(p_records) loop
+    count_data := record->'stockCount';
+    if (record->>'id')::uuid is null or (count_data->>'sessionId')::uuid is null
+       or coalesce(count_data->>'mode', '') not in ('DCC', 'OPNAME')
+       or count_data->>'state' is distinct from 'PENDING'
+       or length(coalesce(record->>'location', '')) not between 1 and 100
+       or length(coalesce(count_data->>'warehouseId', '')) not between 1 and 100
+       or length(coalesce(record->>'notes', '')) > 500
+       or coalesce(record->>'physicalQty', '') !~ '^[0-9]{1,16}$' then
+      raise exception 'Baris opname tidak valid';
+    end if;
+    physical_qty := (record->>'physicalQty')::bigint;
+    if physical_qty > 9007199254740991 then raise exception 'Qty fisik tidak valid'; end if;
+    if coalesce(count_data->>'stockId', '') <> '' then
+      select * into source from public.wms_documents
+      where branch_id = p_branch and collection_name = 'stock' and document_id = count_data->>'stockId';
+      if not found or source.revision is distinct from (count_data->>'revision')::bigint
+         or source.payload->>'skuId' is distinct from record->>'skuId'
+         or source.payload->>'location' is distinct from record->>'location'
+         or source.payload->>'expiredDate' is distinct from record->>'expiredDate'
+         or coalesce(source.payload->>'warehouseId', 'WH-CENTRAL') is distinct from count_data->>'warehouseId'
+         or (source.payload->>'qty')::bigint is distinct from (record->>'systemQty')::bigint then
+        raise exception 'Stok berubah. Muat ulang dan hitung kembali.';
+      end if;
+    elsif physical_qty <> 0 or record->>'systemQty' is distinct from '0'
+          or coalesce(record->>'skuId', '') <> '' then
+      raise exception 'Temuan atau rak kosong tidak valid';
+    end if;
+    record := (record - 'isAdjusted') || jsonb_build_object(
+      'operator', coalesce(nullif(actor.full_name, ''), actor.email),
+      'countOperatorId', actor.id,
+      'timestamp', now(),
+      'difference', physical_qty - (record->>'systemQty')::bigint,
+      'status', case when physical_qty = (record->>'systemQty')::bigint then 'MATCH'
+        when physical_qty > (record->>'systemQty')::bigint then 'PLUS' else 'MINUS' end
+    );
+    insert into public.wms_documents(branch_id, collection_name, document_id, payload)
+    values (p_branch, 'audits', record->>'id', record);
+  end loop;
+end;
+$$;
+
+revoke all on function public.submit_operator_stock_count(text, jsonb) from public, anon;
+grant execute on function public.submit_operator_stock_count(text, jsonb) to authenticated;
+
+commit;
+
+
+-- 20261128181101_item_count_intake.sql
+begin;
+create function public.submit_item_count(p_branch text, p_entry jsonb)
+returns void language plpgsql security definer set search_path = ''
+as $$
+declare
+  actor public.profiles%rowtype;
+  entry_id uuid;
+  qty bigint;
+  sku text := upper(btrim(coalesce(p_entry->>'skuId','')));
+  barcode text := btrim(coalesce(p_entry->>'barcode',''));
+  brand text := btrim(coalesce(p_entry->>'brand',''));
+  rack text := upper(btrim(coalesce(p_entry->>'location','')));
+  warehouse text := btrim(coalesce(p_entry->>'warehouseId',''));
+  ed text := btrim(coalesce(p_entry->>'expiredDate',''));
+  reason text := p_entry->>'reason';
+  box text := btrim(coalesce(p_entry->>'box',''));
+  entry_payload jsonb;
+begin
+  select * into actor from public.profiles where id=auth.uid() and is_active;
+  if not found or actor.role not in ('Operator Opname','Admin','Administrator')
+     or not wms_private.can_access_branch(p_branch) then
+    raise exception 'Akses Count Barang ditolak';
+  end if;
+  if jsonb_typeof(p_entry) is distinct from 'object'
+    or (sku='' and barcode='') or length(sku)>100 or length(barcode)>100
+    or length(brand) not between 1 and 100 or length(rack) not between 1 and 100
+    or length(warehouse) not between 1 and 100 or length(box)>100
+    or coalesce(reason,'') not in ('GOOD','DAMAGE')
+    or coalesce(p_entry->>'qty','') !~ '^[0-9]{1,16}$' then
+    raise exception 'Data hitung tidak valid';
+  end if;
+  if ed <> 'No Expired' then
+    if ed !~ '^[0-9]{2}/[0-9]{2}/[0-9]{4}$' or to_char(to_date(ed,'DD/MM/YYYY'),'DD/MM/YYYY') <> ed then
+      raise exception 'Tanggal kedaluwarsa tidak valid';
+    end if;
+  end if;
+  qty := (p_entry->>'qty')::bigint;
+  entry_id := (p_entry->>'id')::uuid;
+  if entry_id is null or qty > 9007199254740991 then raise exception 'ID atau Qty hitung tidak valid'; end if;
+  entry_payload := jsonb_build_object(
+    'id',entry_id,'timestamp',now(),'skuId',sku,'skuName',sku,'location',rack,
+    'expiredDate',ed,'physicalQty',qty,'operator',coalesce(nullif(actor.full_name,''),actor.email),
+    'countOperatorId',actor.id,'systemQty',0,'difference',qty,'status',case when qty=0 then 'MATCH' else 'PLUS' end,
+    'notes','Count Barang',
+    'itemCount',jsonb_build_object('barcode',barcode,'brand',brand,'reason',reason,'box',box,
+      'warehouseId',warehouse,'state','PENDING')
+  );
+  insert into public.wms_documents(branch_id,collection_name,document_id,payload)
+  values(p_branch,'audits',entry_id::text,entry_payload)
+  on conflict(branch_id,collection_name,document_id) do nothing;
+  if not found and not exists (
+    select 1 from public.wms_documents d where d.branch_id=p_branch and d.collection_name='audits'
+    and d.document_id=entry_id::text and d.payload->>'countOperatorId'=actor.id::text
+    and d.payload - array['timestamp','itemCount','systemQty','difference','status'] =
+        entry_payload - array['timestamp','itemCount','systemQty','difference','status']
+    and (d.payload->'itemCount') - array['state','reviewedAt','reviewedBy','reviewedSkuId','reviewNote'] =
+        (entry_payload->'itemCount') - 'state'
+  ) then raise exception 'ID hasil hitung sudah digunakan'; end if;
+end;
+$$;
+
+revoke all on function public.submit_item_count(text,jsonb) from public,anon;
+grant execute on function public.submit_item_count(text,jsonb) to authenticated;
+create function public.reconcile_item_count(p_branch text, p_id uuid, p_sku text, p_note text)
+returns void language plpgsql security definer set search_path = ''
+as $$
+declare
+  actor public.profiles%rowtype;
+  entry public.wms_documents%rowtype;
+  system_qty bigint;
+  delta bigint;
+  sku text := upper(btrim(coalesce(p_sku,'')));
+begin
+  select * into actor from public.profiles where id=auth.uid() and is_active;
+  if not found or actor.role not in ('Admin','Administrator') or not wms_private.can_access_branch(p_branch) then
+    raise exception 'Hanya admin cabang dapat melakukan rekonsiliasi';
+  end if;
+  if length(sku) not between 1 and 100 or length(coalesce(p_note,'')) > 500 then
+    raise exception 'SKU atau catatan rekonsiliasi tidak valid';
+  end if;
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('write-branch:' || p_branch, 0));
+  select * into entry from public.wms_documents where branch_id=p_branch and collection_name='audits'
+    and document_id=p_id::text for update;
+  if not found or entry.payload#>>'{itemCount,state}' is distinct from 'PENDING' then
+    raise exception 'Hasil hitung sudah diproses atau tidak ditemukan';
+  end if;
+  select coalesce(sum((d.payload->>'qty')::bigint),0) into system_qty
+  from public.wms_documents d
+  where d.branch_id=p_branch and d.collection_name='stock'
+    and upper(btrim(d.payload->>'skuId'))=sku
+    and upper(btrim(d.payload->>'location'))=entry.payload->>'location'
+    and coalesce(d.payload->>'warehouseId','WH-CENTRAL')=entry.payload#>>'{itemCount,warehouseId}'
+    and wms_private.transfer_expired_date(d.payload->>'expiredDate') =
+        wms_private.transfer_expired_date(entry.payload->>'expiredDate')
+    and (coalesce(d.payload->>'status','') ~* '(damage|rusak)' or coalesce(d.payload->>'location','') ~* '(damage|rusak)')
+      = (entry.payload#>>'{itemCount,reason}'='DAMAGE');
+  delta := (entry.payload->>'physicalQty')::bigint-system_qty;
+  update public.wms_documents set payload=entry.payload || jsonb_build_object(
+    'systemQty',system_qty,'difference',delta,'status',case when delta=0 then 'MATCH' when delta>0 then 'PLUS' else 'MINUS' end,
+    'itemCount',(entry.payload->'itemCount') || jsonb_build_object(
+      'state','RECONCILED','reviewedSkuId',sku,'reviewedBy',coalesce(nullif(actor.full_name,''),actor.email),
+      'reviewedAt',now(),'reviewNote',coalesce(p_note,'')
+    )
+  ) where branch_id=p_branch and collection_name='audits' and document_id=p_id::text;
+end;
+$$;
+
+revoke all on function public.reconcile_item_count(text,uuid,text,text) from public,anon;
+grant execute on function public.reconcile_item_count(text,uuid,text,text) to authenticated;
+commit;
+
+
+-- 20261129020149_admin_users_service_role_permissions.sql
+grant select, insert, update on public.profiles to service_role;
+grant select, insert, update on public.branches to service_role;
+
+
+-- 20261129025341_allow_transit_picking.sql
+create or replace function wms_private.stock_pickable(p jsonb) returns boolean language plpgsql stable set search_path='' as $$
+declare ed text=lower(trim(coalesce(p->>'expiredDate',''))); d date;parts text[];
+begin
+ if lower(coalesce(p->>'status',''))~'(damage|rusak|expired|kedaluwarsa|hold|karantina|quarantine)' or lower(coalesce(p->>'location',''))~'(karantina|quarantine|hold|damage|rusak|expired|staging|buffer|urban)' or (lower(coalesce(p->>'location','')) like '%transit%' and lower(trim(coalesce(p->>'location',''))) <> 'transit') or regexp_replace(upper(coalesce(p->>'location','')),'[-_[:space:]]','','g') like '%ZONE1%' then return false;end if;
+ if ed in ('','-','--','no expired','no ed','no_expired','noed') then return true;end if;
+ if ed~'^\d{1,2}/\d{1,2}/\d{4}$' then parts=string_to_array(ed,'/');d=make_date(parts[3]::int,parts[2]::int,parts[1]::int);
+ elsif ed~'^\d{4}-\d{2}-\d{2}$' then d=ed::date;else return false;end if;
+ return d>(now() at time zone 'Asia/Jakarta')::date;
+ exception when others then return false;
+end;$$;
+
+
+-- 20261129080115_item_count_sku_name.sql
+begin;
+create or replace function public.submit_item_count(p_branch text, p_entry jsonb)
+returns void language plpgsql security definer set search_path = ''
+as $$
+declare
+  actor public.profiles%rowtype;
+  entry_id uuid;
+  qty bigint;
+  sku text := upper(btrim(coalesce(p_entry->>'skuId','')));
+  barcode text := btrim(coalesce(p_entry->>'barcode',''));
+  brand text := btrim(coalesce(p_entry->>'brand',''));
+  rack text := upper(btrim(coalesce(p_entry->>'location','')));
+  warehouse text := btrim(coalesce(p_entry->>'warehouseId',''));
+  ed text := btrim(coalesce(p_entry->>'expiredDate',''));
+  reason text := p_entry->>'reason';
+  box text := btrim(coalesce(p_entry->>'box',''));
+  entry_payload jsonb;
+begin
+  select * into actor from public.profiles where id=auth.uid() and is_active;
+  if not found or actor.role not in ('Operator Opname','Admin','Administrator')
+     or not wms_private.can_access_branch(p_branch) then
+    raise exception 'Akses Count Barang ditolak';
+  end if;
+  if jsonb_typeof(p_entry) is distinct from 'object'
+    or (sku='' and barcode='') or length(sku)>100 or length(barcode)>100
+    or length(brand) not between 1 and 100 or length(rack) not between 1 and 100
+    or length(warehouse) not between 1 and 100 or length(box)>100
+    or coalesce(reason,'') not in ('GOOD','DAMAGE')
+    or coalesce(p_entry->>'qty','') !~ '^[0-9]{1,16}$' then
+    raise exception 'Data hitung tidak valid';
+  end if;
+  if ed <> 'No Expired' then
+    if ed !~ '^[0-9]{2}/[0-9]{2}/[0-9]{4}$' or to_char(to_date(ed,'DD/MM/YYYY'),'DD/MM/YYYY') <> ed then
+      raise exception 'Tanggal kedaluwarsa tidak valid';
+    end if;
+  end if;
+  qty := (p_entry->>'qty')::bigint;
+  entry_id := (p_entry->>'id')::uuid;
+  if entry_id is null or qty > 9007199254740991 then raise exception 'ID atau Qty hitung tidak valid'; end if;
+  entry_payload := jsonb_build_object(
+    'id',entry_id,'timestamp',now(),'skuId',sku,'skuName',coalesce(nullif(btrim(p_entry->>'skuName'),''),sku),'location',rack,
+    'expiredDate',ed,'physicalQty',qty,'operator',coalesce(nullif(actor.full_name,''),actor.email),
+    'countOperatorId',actor.id,'systemQty',0,'difference',qty,'status',case when qty=0 then 'MATCH' else 'PLUS' end,
+    'notes','Count Barang',
+    'itemCount',jsonb_build_object('barcode',barcode,'brand',brand,'reason',reason,'box',box,
+      'warehouseId',warehouse,'state','PENDING')
+  );
+  insert into public.wms_documents(branch_id,collection_name,document_id,payload)
+  values(p_branch,'audits',entry_id::text,entry_payload)
+  on conflict(branch_id,collection_name,document_id) do nothing;
+  if not found and not exists (
+    select 1 from public.wms_documents d where d.branch_id=p_branch and d.collection_name='audits'
+    and d.document_id=entry_id::text and d.payload->>'countOperatorId'=actor.id::text
+    and d.payload - array['timestamp','itemCount','systemQty','difference','status'] =
+        entry_payload - array['timestamp','itemCount','systemQty','difference','status']
+    and (d.payload->'itemCount') - array['state','reviewedAt','reviewedBy','reviewedSkuId','reviewNote'] =
+        (entry_payload->'itemCount') - 'state'
+  ) then raise exception 'ID hasil hitung sudah digunakan'; end if;
+end;
+$$;
+
+commit;
+
+
+-- 20261129081318_delete_item_count.sql
+begin;
+create function public.delete_item_count(p_branch text, p_id uuid, p_state text)
+returns void language plpgsql security definer set search_path = ''
+as $$
+begin
+  if not exists (select 1 from public.profiles where id = auth.uid()
+      and is_active and role in ('Admin', 'Administrator'))
+      or wms_private.can_access_branch(p_branch) is not true then
+    raise exception 'Hanya admin cabang dapat menghapus hasil hitung';
+  end if;
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('write-branch:' || p_branch, 0));
+  delete from public.wms_documents
+  where branch_id = p_branch and collection_name = 'audits' and document_id = p_id::text
+    and p_state in ('PENDING', 'RECONCILED') and payload#>>'{itemCount,state}' = p_state;
+  if not found then
+    raise exception 'Hasil hitung telah berubah atau sudah dihapus. Muat ulang daftar.';
+  end if;
+end;
+$$;
+revoke all on function public.delete_item_count(text, uuid, text) from public, anon;
+grant execute on function public.delete_item_count(text, uuid, text) to authenticated;
+commit;
+
+
+-- 20261129082613_standalone_item_counts.sql
+begin;
+create or replace function public.submit_item_count(p_branch text, p_entry jsonb)
+returns void language plpgsql security definer set search_path = ''
+as $$
+declare
+  actor public.profiles%rowtype;
+  entry_id uuid;
+  qty bigint;
+  sku text := upper(btrim(coalesce(p_entry->>'skuId','')));
+  item_name text := btrim(coalesce(p_entry->>'skuName',''));
+  barcode text := btrim(coalesce(p_entry->>'barcode',''));
+  brand text := btrim(coalesce(p_entry->>'brand',''));
+  rack text := upper(btrim(coalesce(p_entry->>'location','')));
+  warehouse text := btrim(coalesce(p_entry->>'warehouseId',''));
+  ed text := btrim(coalesce(p_entry->>'expiredDate',''));
+  reason text := p_entry->>'reason';
+  box text := btrim(coalesce(p_entry->>'box',''));
+  entry_payload jsonb;
+begin
+  select * into actor from public.profiles where id=auth.uid() and is_active;
+  if not found or actor.role not in ('Operator Opname','Admin','Administrator')
+     or not wms_private.can_access_branch(p_branch) then
+    raise exception 'Akses Count Barang ditolak';
+  end if;
+  if jsonb_typeof(p_entry) is distinct from 'object'
+    or (sku='' and barcode='' and item_name='') or length(sku)>100 or length(barcode)>100
+    or length(brand)>100 or length(rack) not between 1 and 100
+    or length(warehouse) not between 1 and 100 or length(box)>100
+    or coalesce(reason,'') not in ('GOOD','DAMAGE')
+    or coalesce(p_entry->>'qty','') !~ '^[0-9]{1,16}$' then
+    raise exception 'Data hitung tidak valid';
+  end if;
+  if ed <> 'No Expired' then
+    if ed !~ '^[0-9]{2}/[0-9]{2}/[0-9]{4}$' or to_char(to_date(ed,'DD/MM/YYYY'),'DD/MM/YYYY') <> ed then
+      raise exception 'Tanggal kedaluwarsa tidak valid';
+    end if;
+  end if;
+  qty := (p_entry->>'qty')::bigint;
+  entry_id := (p_entry->>'id')::uuid;
+  if entry_id is null or qty > 9007199254740991 then raise exception 'ID atau Qty hitung tidak valid'; end if;
+  entry_payload := jsonb_build_object(
+    'id',entry_id,'timestamp',now(),'skuId',sku,'skuName',coalesce(nullif(item_name,''),sku),'location',rack,
+    'expiredDate',ed,'physicalQty',qty,'operator',coalesce(nullif(actor.full_name,''),actor.email),
+    'countOperatorId',actor.id,'systemQty',0,'difference',qty,'status',case when qty=0 then 'MATCH' else 'PLUS' end,
+    'notes','Count Barang',
+    'itemCount',jsonb_build_object('barcode',barcode,'brand',brand,'reason',reason,'box',box,
+      'warehouseId',warehouse,'state','RECORDED')
+  );
+  insert into public.wms_documents(branch_id,collection_name,document_id,payload)
+  values(p_branch,'audits',entry_id::text,entry_payload)
+  on conflict(branch_id,collection_name,document_id) do nothing;
+  if not found and not exists (
+    select 1 from public.wms_documents d where d.branch_id=p_branch and d.collection_name='audits'
+    and d.document_id=entry_id::text and d.payload->>'countOperatorId'=actor.id::text
+    and d.payload - array['timestamp','itemCount','systemQty','difference','status'] =
+        entry_payload - array['timestamp','itemCount','systemQty','difference','status']
+    and (d.payload->'itemCount') - array['state','reviewedAt','reviewedBy','reviewedSkuId','reviewNote'] =
+        (entry_payload->'itemCount') - 'state'
+  ) then raise exception 'ID hasil hitung sudah digunakan'; end if;
+end;
+$$;
+
+create or replace function public.delete_item_count(p_branch text, p_id uuid, p_state text)
+returns void language plpgsql security definer set search_path = ''
+as $$
+declare
+  actor_role text;
+begin
+  select role into actor_role from public.profiles where id = auth.uid() and is_active;
+  if not found or actor_role not in ('Admin', 'Administrator', 'Operator Opname')
+      or wms_private.can_access_branch(p_branch) is not true then
+    raise exception 'Akses Count Barang ditolak';
+  end if;
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended('write-branch:' || p_branch, 0));
+  delete from public.wms_documents
+  where branch_id = p_branch and collection_name = 'audits' and document_id = p_id::text
+    and (actor_role in ('Admin', 'Administrator') or payload->>'countOperatorId' = auth.uid()::text)
+    and p_state in ('RECORDED', 'PENDING', 'RECONCILED') and payload#>>'{itemCount,state}' = p_state;
+  if not found then
+    raise exception 'Hasil hitung telah berubah atau sudah dihapus. Muat ulang daftar.';
+  end if;
+end;
+$$;
+revoke all on function public.delete_item_count(text, uuid, text) from public, anon;
+grant execute on function public.delete_item_count(text, uuid, text) to authenticated;
+revoke execute on function public.reconcile_item_count(text,uuid,text,text) from authenticated;
+commit;
+
+
+-- 20261129083301_bulk_delete_item_counts.sql
+begin;
+create function public.delete_item_counts(p_branch text, p_items jsonb)
+returns void language plpgsql security invoker set search_path = ''
+as $$
+declare
+  item record;
+begin
+  if jsonb_typeof(p_items) is distinct from 'array' then
+    raise exception 'Daftar hasil hitung tidak valid';
+  end if;
+  if jsonb_array_length(p_items) = 0 then
+    raise exception 'Pilih hasil hitung yang ingin dihapus';
+  end if;
+  for item in select id, state from jsonb_to_recordset(p_items) as selected(id uuid, state text)
+  loop
+    perform public.delete_item_count(p_branch, item.id, item.state);
+  end loop;
+end;
+$$;
+revoke all on function public.delete_item_counts(text,jsonb) from public, anon;
+grant execute on function public.delete_item_counts(text,jsonb) to authenticated;
+commit;
+
+
+-- 20261129084341_optional_item_count_rack.sql
+begin;
+create or replace function public.submit_item_count(p_branch text, p_entry jsonb)
+returns void language plpgsql security definer set search_path = ''
+as $$
+declare
+  actor public.profiles%rowtype;
+  entry_id uuid;
+  qty bigint;
+  sku text := upper(btrim(coalesce(p_entry->>'skuId','')));
+  item_name text := btrim(coalesce(p_entry->>'skuName',''));
+  barcode text := btrim(coalesce(p_entry->>'barcode',''));
+  brand text := btrim(coalesce(p_entry->>'brand',''));
+  rack text := upper(btrim(coalesce(p_entry->>'location','')));
+  warehouse text := btrim(coalesce(p_entry->>'warehouseId',''));
+  ed text := btrim(coalesce(p_entry->>'expiredDate',''));
+  reason text := p_entry->>'reason';
+  box text := btrim(coalesce(p_entry->>'box',''));
+  entry_payload jsonb;
+begin
+  select * into actor from public.profiles where id=auth.uid() and is_active;
+  if not found or actor.role not in ('Operator Opname','Admin','Administrator')
+     or not wms_private.can_access_branch(p_branch) then
+    raise exception 'Akses Count Barang ditolak';
+  end if;
+  if jsonb_typeof(p_entry) is distinct from 'object'
+    or (sku='' and barcode='' and item_name='') or length(sku)>100 or length(barcode)>100
+    or length(brand)>100 or length(rack)>100
+    or length(warehouse) not between 1 and 100 or length(box)>100
+    or coalesce(reason,'') not in ('GOOD','DAMAGE')
+    or coalesce(p_entry->>'qty','') !~ '^[0-9]{1,16}$' then
+    raise exception 'Data hitung tidak valid';
+  end if;
+  if ed <> 'No Expired' then
+    if ed !~ '^[0-9]{2}/[0-9]{2}/[0-9]{4}$' or to_char(to_date(ed,'DD/MM/YYYY'),'DD/MM/YYYY') <> ed then
+      raise exception 'Tanggal kedaluwarsa tidak valid';
+    end if;
+  end if;
+  qty := (p_entry->>'qty')::bigint;
+  entry_id := (p_entry->>'id')::uuid;
+  if entry_id is null or qty > 9007199254740991 then raise exception 'ID atau Qty hitung tidak valid'; end if;
+  entry_payload := jsonb_build_object(
+    'id',entry_id,'timestamp',now(),'skuId',sku,'skuName',coalesce(nullif(item_name,''),sku),'location',rack,
+    'expiredDate',ed,'physicalQty',qty,'operator',coalesce(nullif(actor.full_name,''),actor.email),
+    'countOperatorId',actor.id,'systemQty',0,'difference',qty,'status',case when qty=0 then 'MATCH' else 'PLUS' end,
+    'notes','Count Barang',
+    'itemCount',jsonb_build_object('barcode',barcode,'brand',brand,'reason',reason,'box',box,
+      'warehouseId',warehouse,'state','RECORDED')
+  );
+  insert into public.wms_documents(branch_id,collection_name,document_id,payload)
+  values(p_branch,'audits',entry_id::text,entry_payload)
+  on conflict(branch_id,collection_name,document_id) do nothing;
+  if not found and not exists (
+    select 1 from public.wms_documents d where d.branch_id=p_branch and d.collection_name='audits'
+    and d.document_id=entry_id::text and d.payload->>'countOperatorId'=actor.id::text
+    and d.payload - array['timestamp','itemCount','systemQty','difference','status'] =
+        entry_payload - array['timestamp','itemCount','systemQty','difference','status']
+    and (d.payload->'itemCount') - array['state','reviewedAt','reviewedBy','reviewedSkuId','reviewNote'] =
+        (entry_payload->'itemCount') - 'state'
+  ) then raise exception 'ID hasil hitung sudah digunakan'; end if;
+end;
+$$;
+
+commit;
 

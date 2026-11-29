@@ -3,9 +3,9 @@ import test from 'node:test';
 import { performance } from 'node:perf_hooks';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const requireFromRoot = createRequire(path.join(ROOT, 'package.json'));
 const { createServer: createViteServer } = await import(pathToFileURL(requireFromRoot.resolve('vite')).href);
 const { JSDOM } = requireFromRoot('jsdom');
@@ -36,10 +36,13 @@ test('HistoryOrder paginates 4,000 rows (1,000 orders x 4 SKUs) cleanly across b
     plugins: [
       {
         name: 'virtual-history-order-ui-entry',
+        enforce: 'pre',
         resolveId(id) {
+          if (id === '../supabase') return '\0history-test-db';
           if (id === 'virtual:history-order-ui-entry') return '\0virtual:history-order-ui-entry';
         },
         load(id) {
+          if (id === '\0history-test-db') return "export const supabase = null; export const getActiveBranch = () => 'CENTER';";
           if (id === '\0virtual:history-order-ui-entry') {
             return `
               import React, { act } from 'react';

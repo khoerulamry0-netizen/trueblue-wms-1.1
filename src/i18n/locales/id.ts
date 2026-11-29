@@ -4,6 +4,7 @@ export const id = {
   'nav.operations': 'Operasional',
   'nav.outboundB2bGroup': 'OUTBOUND B2B',
   'nav.outboundOnlineGroup': 'OUTBOUND ONLINE',
+  'nav.shippingGroup': 'SHIPPING & MANIFEST',
   'nav.masterData': 'Master Data',
   'nav.administration': 'Administrasi',
   
@@ -26,6 +27,8 @@ export const id = {
   'nav.onlineSorting': 'Sorting Basket',
   'nav.onlinePacking': 'Packing Online',
   'nav.onlineHistory': 'Riwayat Order Online',
+  'nav.shippingManifest': 'Manifest & Ekspedisi',
+  'nav.webhookApi': 'Webhook Marketplace',
   'nav.outboundQuick': 'Outbound Cepat',
   'nav.warehouseTransfer': 'Warehouse & Transfer',
   'nav.stockOpname': 'Stock Opname (DCC)',
@@ -361,8 +364,8 @@ export const id = {
   'receipt.totalItems': 'TOTAL ISI PAKET:',
 
   // Login Screen
-  'login.title': 'Akses Sistem TRUEBLUE WMS',
-  'login.subtitle': 'Masuk dengan akun operator Supabase yang sudah diundang.',
+  'login.title': 'Akses Sistem WMS',
+  'login.subtitle': 'Masuk dengan akun operator yang sudah terdaftar.',
   'login.brandTag': 'WAREHOUSE OPERATION',
   'login.brandDesc': 'Sistem pengelolaan stok gudang supermarket modern: kontrol persediaan sembako & FMCG, pelacakan tanggal kadaluarsa FEFO, inbound penerimaan supplier, dan order gerai toko secara real-time.',
   'login.featureFefo': 'Kontrol Kadaluarsa FEFO (First-Expired-First-Out)',

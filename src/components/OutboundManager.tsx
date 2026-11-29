@@ -2,9 +2,9 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { StockItem, OutboundItem, Warehouse, UserAccount, BranchOperationType, ChannelOperationType } from '../types';
 import { resolveOrderType } from '../utils/orderType';
 import { findSkuId, getBarcodeForSku } from '../data/barcodeMap';
-import { formatNumber, getStatusBadgeClass, isStockPickable, getAvailableStockPool } from '../utils/calculations';
+import { formatNumber, getStatusBadgeClass, isStockPickable, getAvailableStockPool, normalizeDateToDmy } from '../utils/calculations';
 import { ensureCentralWarehouse, isCentralWarehouse } from '../utils/warehouseRouting';
-import OrderFileImport from './OrderFileImport';
+import * as XLSX from 'xlsx';
 import { useLanguage } from '../i18n/LanguageContext';
 import { 
   Scan, 
@@ -24,13 +24,23 @@ import {
   Building2,
   Clock,
   Layers,
-  ArrowRight
+  ArrowRight,
+  ChevronDown,
+  ChevronRight,
+  Upload
 } from 'lucide-react';
+
+function historyOrderKey(item: OutboundItem): string {
+  const orderNumber = item.orderNumber?.trim();
+  return orderNumber ? 'order:' + orderNumber : 'document:' + (item.referenceNumber || item.id);
+}
 
 interface OutboundManagerProps {
   stock: StockItem[];
   orderHistory?: OutboundItem[];
   warehouses?: Warehouse[];
+  onCancelQuickOrder: (items: OutboundItem[], reason: string) => Promise<void>;
+  onEditQuickOrder: (edits: { original: OutboundItem; updated: OutboundItem }[]) => Promise<boolean>;
   onProcessOutbound: (items: Omit<OutboundItem, 'id' | 'timestamp'>[]) => Promise<boolean>;
   currentUser?: UserAccount | null;
   branchOperationType?: BranchOperationType;
@@ -69,6 +79,8 @@ export default function OutboundManager({
   orderHistory = [],
   warehouses = [],
   onProcessOutbound,
+  onCancelQuickOrder,
+  onEditQuickOrder,
   currentUser,
   branchOperationType = 'HYBRID',
 }: OutboundManagerProps) {
@@ -91,7 +103,25 @@ export default function OutboundManager({
 
   const [refNumber, setRefNumber] = useState(generateQuickRef);
   const [batchNumber, setBatchNumber] = useState('');
-  const [activeSubTab, setActiveSubTab] = useState<'scan' | 'import'>('scan');
+  const [activeSubTab, setActiveSubTab] = useState<'scan' | 'import'>('import');
+  const [uploadRows, setUploadRows] = useState<Array<{
+    barcode: string;
+    skuId: string;
+    skuName: string;
+    qty: number;
+    expiredDate: string;
+    boxNumber: string;
+    orderNumber: string;
+    customerName: string;
+    customerAddress: string;
+    customerPhone: string;
+    availableQty: number;
+    matchedLocation: string;
+    matchedExpDate: string;
+    isValid: boolean;
+    error?: string;
+  }>>([]);
+  const [uploadBusy, setUploadBusy] = useState(false);
   const availableWarehouses = useMemo(() => {
     return ensureCentralWarehouse(warehouses);
   }, [warehouses]);
@@ -102,7 +132,12 @@ export default function OutboundManager({
   });
 
   // History Tab Filters
+  const [orderAction, setOrderAction] = useState<{ mode: 'edit' | 'cancel'; key: string; label: string; rows: OutboundItem[] } | null>(null);
+  const [orderActionBusy, setOrderActionBusy] = useState(false);
+  const [orderActionError, setOrderActionError] = useState('');
   const [historySearch, setHistorySearch] = useState('');
+  const [expandedOrders, setExpandedOrders] = useState<Set<string>>(() => new Set());
+  const [selectedOrders, setSelectedOrders] = useState<Set<string>>(() => new Set());
   const [historyDateFilter, setHistoryDateFilter] = useState<'all' | 'today' | '7days' | '30days'>('all');
   const [historyWarehouseFilter, setHistoryWarehouseFilter] = useState<string>('all');
 
@@ -330,6 +365,267 @@ export default function OutboundManager({
     setScanningMessage('✓ Sukses! Outbound Cepat selesai dan stok sistem langsung dipotong secara real-time.');
   };
 
+  const handleDownloadOutboundTemplate = () => {
+    const templateData = [
+      {
+        'No Order': 'ORD-001',
+        'Barcode (Opsional)': '',
+        'SKU ID': 'SKU-001',
+        'Qty': 10,
+        'No Box': 'BOX-001',
+        'Customer Name': 'Pelanggan Contoh',
+        'Alamat (Opsional)': '',
+        'No HP (Opsional)': ''
+      }
+    ];
+    const worksheet = XLSX.utils.json_to_sheet(templateData);
+    worksheet['!cols'] = [
+      { wch: 22 }, // No Order
+      { wch: 24 }, // Barcode (Opsional)
+      { wch: 18 }, // SKU ID
+      { wch: 12 }, // Qty
+      { wch: 18 }, // No Box
+      { wch: 26 }, // Customer Name
+      { wch: 42 }, // Alamat (Opsional)
+      { wch: 22 }  // No HP (Opsional)
+    ];
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'TEMPLATE_OUTBOUND');
+    XLSX.writeFile(workbook, 'Template_Outbound_Upload_TKS.xlsx');
+  };
+
+  const handleOutboundFileUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const data = new Uint8Array(e.target?.result as ArrayBuffer);
+        const workbook = XLSX.read(data, { type: 'array' });
+        const sheetName = workbook.SheetNames[0];
+        const rows: any[] = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '' });
+        if (rows.length === 0) {
+          alert('File Excel/CSV kosong.');
+          return;
+        }
+        const remainingPool = new Map<string, number>();
+        availableStock.forEach(s => remainingPool.set(s.id, s.qty));
+
+        const parsed = rows.map((row) => {
+          const keys = Object.keys(row);
+          const findKeyVal = (candidates: string[]) => {
+            const matchedKey = keys.find(k => {
+              const cleanKey = k.toLowerCase().replace(/[^a-z0-9]/g, '');
+              return candidates.some(c => {
+                const cleanC = c.toLowerCase().replace(/[^a-z0-9]/g, '');
+                return cleanKey === cleanC || cleanKey.includes(cleanC);
+              });
+            });
+            const val = matchedKey !== undefined ? row[matchedKey] : '';
+            return val !== undefined && val !== null ? String(val).trim() : '';
+          };
+
+          const customerNameHeaders = ['customername', 'namapelanggan', 'namacustomer'];
+          const requiresCustomerName = keys.some(key => customerNameHeaders.includes(key.toLowerCase().replace(/[^a-z0-9]/g, '')));
+          const customer = {
+            customerName: findKeyVal(customerNameHeaders),
+            customerAddress: findKeyVal(['customeraddress', 'alamat', 'address']),
+            customerPhone: findKeyVal(['customerphone', 'nohp', 'nomorhp', 'phone', 'telepon']),
+          };
+          const orderNumber = findKeyVal(['noorder', 'ordernumber', 'nomororder', 'orderno']);
+          const rawBarcode = findKeyVal(['barcode', 'ean', 'upc', 'kodebarcode']);
+          const rawSkuId = findKeyVal(['skuid', 'sku', 'kodesku', 'kodebarang', 'itemcode']);
+          const rawQty = findKeyVal(['qty', 'quantity', 'jumlah', 'pcs', 'keluar']);
+          const rawEd = findKeyVal(['edbarang', 'expireddate', 'expdate', 'ed', 'expired', 'tanggaled']);
+          const rawBox = findKeyVal(['nomorbox', 'nobox', 'box', 'boxno', 'boxnumber']);
+
+          let skuId = rawSkuId.toUpperCase();
+          if (!skuId && rawBarcode) {
+            const matchByBarcode = availableStock.find(s => (s.barcode || '').trim().toUpperCase() === rawBarcode.toUpperCase());
+            skuId = matchByBarcode ? matchByBarcode.skuId.toUpperCase() : findSkuId(rawBarcode).toUpperCase();
+          }
+
+          const qtyNum = /^\d+$/.test(rawQty) ? Number(rawQty) : NaN;
+          const normEd = rawEd ? (normalizeDateToDmy(rawEd) || rawEd) : '';
+
+          if (!skuId) {
+            return {
+              barcode: rawBarcode,
+              skuId: '-',
+              skuName: '-',
+              qty: 0,
+              expiredDate: normEd,
+              boxNumber: rawBox,
+              orderNumber,
+              ...customer,
+              availableQty: 0,
+              matchedLocation: '-',
+              matchedExpDate: '-',
+              isValid: false,
+              error: 'Barcode / SKU ID kosong'
+            };
+          }
+          if (!Number.isSafeInteger(qtyNum) || qtyNum <= 0 || (requiresCustomerName && !customer.customerName)) {
+            return {
+              barcode: rawBarcode,
+              skuId,
+              skuName: '-',
+              qty: 0,
+              expiredDate: normEd,
+              boxNumber: rawBox,
+              orderNumber,
+              ...customer,
+              availableQty: 0,
+              matchedLocation: '-',
+              matchedExpDate: '-',
+              isValid: false,
+              error: requiresCustomerName && !customer.customerName ? 'Customer Name wajib diisi' : `Qty "${rawQty}" tidak valid`
+            };
+          }
+
+          const candidates = availableStock
+            .filter(s =>
+              s.skuId.toUpperCase() === skuId &&
+              isStockPickable(s) &&
+              (remainingPool.get(s.id) || 0) > 0 &&
+              (!normEd || normalizeDateToDmy(s.expiredDate) === normEd)
+            )
+            .sort((a, b) => parseDateForSort(a.expiredDate) - parseDateForSort(b.expiredDate));
+
+          const totalAvailable = candidates.reduce((sum, s) => sum + (remainingPool.get(s.id) || 0), 0);
+          const best = candidates[0];
+
+          if (!best || totalAvailable < qtyNum) {
+            return {
+              barcode: rawBarcode,
+              skuId,
+              skuName: best?.skuName || availableStock.find(s => s.skuId.toUpperCase() === skuId)?.skuName || skuId,
+              qty: qtyNum,
+              expiredDate: normEd,
+              boxNumber: rawBox,
+              orderNumber,
+              ...customer,
+              availableQty: totalAvailable,
+              matchedLocation: best?.location || '-',
+              matchedExpDate: best?.expiredDate || normEd || '-',
+              isValid: false,
+              error: totalAvailable === 0
+                ? (normEd ? `Stok SKU ${skuId} ED ${normEd} kosong` : `Stok SKU ${skuId} kosong`)
+                : `Stok kurang (tersedia ${totalAvailable})`
+            };
+          }
+
+          let toTake = qtyNum;
+          for (const c of candidates) {
+            if (toTake <= 0) break;
+            const avail = remainingPool.get(c.id) || 0;
+            const take = Math.min(avail, toTake);
+            remainingPool.set(c.id, avail - take);
+            toTake -= take;
+          }
+
+          return {
+            barcode: rawBarcode || getBarcodeForSku(skuId),
+            skuId,
+            skuName: best.skuName,
+            qty: qtyNum,
+            expiredDate: normEd,
+            boxNumber: rawBox,
+            orderNumber,
+            ...customer,
+            availableQty: totalAvailable,
+            matchedLocation: best.location,
+            matchedExpDate: best.expiredDate,
+            isValid: true
+          };
+        });
+
+        setUploadRows(parsed);
+      } catch (err) {
+        console.error('Outbound upload error:', err);
+        alert('Gagal membaca file Excel/CSV.');
+      }
+    };
+    reader.readAsArrayBuffer(file);
+    event.target.value = '';
+  };
+
+  const handleExecuteOutboundUpload = async () => {
+    const validRows = uploadRows.filter(r => r.isValid);
+    if (validRows.length === 0 || uploadRows.some(r => !r.isValid)) {
+      alert('Pastikan semua baris valid sebelum memotong stok.');
+      return;
+    }
+    setUploadBusy(true);
+    try {
+      const selectedWh = availableWarehouses.find(w => w.id === selectedWarehouseId);
+      const operatorName = currentUser?.fullName || 'WMS Outbound Officer';
+      const channelType: ChannelOperationType = effectiveOrderType || 'B2B';
+      const remainingPool = new Map<string, number>();
+      availableStock.forEach(s => remainingPool.set(s.id, s.qty));
+
+      const itemsToProcess: Omit<OutboundItem, 'id' | 'timestamp'>[] = [];
+      for (const row of validRows) {
+        const candidates = availableStock
+          .filter(s =>
+            s.skuId.toUpperCase() === row.skuId &&
+            isStockPickable(s) &&
+            (remainingPool.get(s.id) || 0) > 0 &&
+            (!row.expiredDate || normalizeDateToDmy(s.expiredDate) === normalizeDateToDmy(row.expiredDate))
+          )
+          .sort((a, b) => parseDateForSort(a.expiredDate) - parseDateForSort(b.expiredDate));
+
+        let toTake = row.qty;
+        for (const c of candidates) {
+          if (toTake <= 0) break;
+          const avail = remainingPool.get(c.id) || 0;
+          const take = Math.min(avail, toTake);
+          if (take <= 0) continue;
+          remainingPool.set(c.id, avail - take);
+          toTake -= take;
+          itemsToProcess.push({
+            referenceNumber: refNumber,
+            ...(row.orderNumber ? { orderNumber: row.orderNumber } : {}),
+            ...(row.customerName ? { customerName: row.customerName } : {}),
+            ...(row.customerAddress ? { customerAddress: row.customerAddress } : {}),
+            ...(row.customerPhone ? { customerPhone: row.customerPhone } : {}),
+            skuId: c.skuId,
+            skuName: c.skuName,
+            expiredDate: c.expiredDate,
+            qty: take,
+            location: c.location,
+            scanned: true,
+            status: 'Completed',
+            outboundType: 'quick',
+            isQuickOutbound: true,
+            orderType: channelType,
+            orderSource: channelType === 'ONLINE' ? 'QUICK_OUTBOUND_ONLINE' : 'QUICK_OUTBOUND_B2B',
+            batchNumber: row.boxNumber || batchNumber || undefined,
+            warehouseId: selectedWarehouseId || 'WH-CENTRAL',
+            warehouseName: selectedWh?.name || 'Gudang Pusat',
+            picked: true,
+            stockDeducted: true,
+            packedBy: operatorName,
+            notes: `Outbound Upload (Potong Stok Langsung)${row.boxNumber ? ` · Box: ${row.boxNumber}` : ''}`
+          });
+        }
+        if (toTake > 0) {
+          alert(`Stok ${row.skuId} kurang ${toTake} pcs. Periksa ulang file sebelum melanjutkan.`);
+          return;
+        }
+      }
+
+      const success = await onProcessOutbound(itemsToProcess);
+      if (success) {
+        setUploadRows([]);
+        setRefNumber(generateQuickRef());
+        setScanningMessage(`✓ Sukses! ${validRows.length} baris Outbound Upload selesai dan stok langsung dipotong.`);
+      }
+    } finally {
+      setUploadBusy(false);
+    }
+  };
+
   // List of distinct SKUs with available pickable stock to display as clickable barcodes for testing
   const quickBarcodes = useMemo(() => {
     const uniqueMap = new Map<string, string>();
@@ -379,10 +675,16 @@ export default function OutboundManager({
         }
       }
 
+      return true;
+    });
+  }, [quickOutboundHistory, historyWarehouseFilter, historyDateFilter]);
+
+  const searchedHistory = useMemo(() => {
+    const matchingOrders = new Set(filteredQuickHistory.filter(item => {
       // Search filter
       if (historySearch.trim()) {
         const term = historySearch.toLowerCase().trim();
-        const matchesRef = item.referenceNumber?.toLowerCase().includes(term);
+        const matchesRef = item.referenceNumber?.toLowerCase().includes(term) || item.orderNumber?.toLowerCase().includes(term);
         const matchesSku = item.skuId?.toLowerCase().includes(term);
         const matchesName = item.skuName?.toLowerCase().includes(term);
         const matchesUser = (item.createdBy || item.pickedBy || item.packedBy || '')?.toLowerCase().includes(term);
@@ -393,26 +695,111 @@ export default function OutboundManager({
       }
 
       return true;
-    });
-  }, [quickOutboundHistory, historyWarehouseFilter, historyDateFilter, historySearch]);
+    }).map(historyOrderKey));
+    return filteredQuickHistory.filter(item => matchingOrders.has(historyOrderKey(item)));
+  }, [filteredQuickHistory, historySearch]);
+
+  const historyGroups = useMemo(() => {
+    const groups = new Map<string, OutboundItem[]>();
+    for (const row of searchedHistory) {
+      const key = historyOrderKey(row);
+      const rows = groups.get(key);
+      if (rows) rows.push(row);
+      else groups.set(key, [row]);
+    }
+    return Array.from(groups, ([key, rows]) => ({ key, rows, label: rows[0].orderNumber?.trim() || rows[0].referenceNumber || rows[0].id }));
+  }, [searchedHistory]);
+  const selectedHistoryGroups = historyGroups.filter(group => selectedOrders.has(group.key));
+
+  const canManageHistory = ['Admin', 'Administrator'].includes(currentUser?.role || '');
+  const fullHistoryGroups = useMemo(() => {
+    const groups = new Map<string, OutboundItem[]>();
+    for (const row of quickOutboundHistory) {
+      const key = historyOrderKey(row);
+      const rows = groups.get(key);
+      if (rows) rows.push(row);
+      else groups.set(key, [row]);
+    }
+    return groups;
+  }, [quickOutboundHistory]);
+
+  const submitOrderAction = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!orderAction || orderActionBusy || !canManageHistory) return;
+    const form = new FormData(event.currentTarget);
+    const field = (key: string) => String(form.get(key) ?? '').trim();
+    setOrderActionBusy(true);
+    setOrderActionError('');
+    try {
+      const current = fullHistoryGroups.get(orderAction.key) || [];
+      const previousIds = new Set(orderAction.rows.map(row => row.id));
+      if (current.length !== previousIds.size || current.some(row => !previousIds.has(row.id) || (row.status !== 'Cancelled' && (row.shipped || row.shippedAt)))) {
+        throw new Error('Order berubah. Tutup form lalu buka kembali.');
+      }
+      if (orderAction.mode === 'cancel') {
+        if (field('reason').length < 5) throw new Error('Isi alasan minimal 5 karakter.');
+        await onCancelQuickOrder(orderAction.rows.filter(row => row.status !== 'Cancelled'), field('reason'));
+      } else {
+        const metadata = {
+          orderNumber: field('orderNumber'),
+          customerName: field('customerName'),
+          customerAddress: field('customerAddress'),
+          customerPhone: field('customerPhone'),
+        };
+        if (metadata.orderNumber && historyOrderKey({ ...orderAction.rows[0], orderNumber: metadata.orderNumber }) !== orderAction.key &&
+          fullHistoryGroups.has('order:' + metadata.orderNumber)) throw new Error('No Order sudah digunakan.');
+        const saved = await onEditQuickOrder(orderAction.rows.filter(row => row.status !== 'Cancelled').map(original => ({ original, updated: { ...original, ...metadata } })));
+        if (!saved) return;
+      }
+      setOrderAction(null);
+    } catch (error) {
+      setOrderActionError(error instanceof Error ? error.message : String((error as { message?: string })?.message || 'Order gagal diproses.'));
+    } finally {
+      setOrderActionBusy(false);
+    }
+  };
+
+  const handleExportSelectedOrders = () => {
+    const rows = selectedHistoryGroups.flatMap(group => group.rows.map(item => ({
+      'No Order': item.orderNumber || '',
+      'No Dokumen': item.referenceNumber,
+      'Waktu Selesai': formatIsoDateTime(item.completedAt || item.timestamp),
+      'Customer Name': item.customerName || '',
+      'SKU ID': item.skuId,
+      'Nama Barang': item.skuName,
+      'Qty (Pcs)': item.qty,
+      'No Box': item.batchNumber || '',
+      'Lokasi Rak': item.location,
+      'ED Barang': item.expiredDate || '',
+      'Gudang': item.warehouseName || item.warehouseId || 'WH-CENTRAL',
+      'Petugas': item.createdBy || item.pickedBy || item.packedBy || '',
+      'Status': item.status,
+    })));
+    if (!rows.length) return;
+    const workbook = XLSX.utils.book_new();
+    const sheet = XLSX.utils.json_to_sheet(rows);
+    sheet['!cols'] = [22, 29, 21, 26, 18, 42, 12, 16, 16, 16, 26, 22, 16].map(wch => ({ wch }));
+    XLSX.utils.book_append_sheet(workbook, sheet, 'Outbound Cepat');
+    XLSX.writeFile(workbook, 'Outbound_Cepat_Pilihan_' + new Date().toISOString().slice(0, 10) + '.xlsx');
+  };
 
   // Quick Outbound History KPIs
   const historyStats = useMemo(() => {
-    const totalTransactions = new Set(filteredQuickHistory.map(item => item.referenceNumber)).size;
-    const totalPcs = filteredQuickHistory.reduce((sum, item) => sum + item.qty, 0);
-    const totalSkus = new Set(filteredQuickHistory.map(item => item.skuId)).size;
+    const totalTransactions = new Set(searchedHistory.map(item => item.referenceNumber)).size;
+    const totalPcs = searchedHistory.reduce((sum, item) => sum + (item.status === 'Cancelled' ? 0 : item.qty), 0);
+    const totalSkus = new Set(searchedHistory.map(item => item.skuId)).size;
     return { totalTransactions, totalPcs, totalSkus };
-  }, [filteredQuickHistory]);
+  }, [searchedHistory]);
 
   // Export to CSV Function
   const handleExportHistoryCsv = () => {
-    if (filteredQuickHistory.length === 0) {
+    if (searchedHistory.length === 0) {
       alert('Tidak ada data riwayat outbound cepat untuk diexport.');
       return;
     }
 
     const headers = ['Waktu Selesai', 'No Dokumen', 'SKU ID', 'Nama Produk', 'Lokasi Rak', 'Expired Date', 'Qty (Pcs)', 'Gudang', 'Petugas', 'Status'];
-    const rows = filteredQuickHistory.map(item => [
+    const rows = searchedHistory.map(item => [
       `"${formatIsoDateTime(item.completedAt || item.timestamp)}"`,
       `"${item.referenceNumber}"`,
       `"${item.skuId}"`,
@@ -422,7 +809,7 @@ export default function OutboundManager({
       item.qty,
       `"${item.warehouseName || item.warehouseId || 'WH-CENTRAL'}"`,
       `"${item.createdBy || item.pickedBy || 'Operator'}"`,
-      `"Selesai (Stok Terpotong Langsung)"`
+      item.status === 'Cancelled' ? '"Dibatalkan"' : '"Selesai (Stok Terpotong Langsung)"'
     ]);
 
     const csvContent = 'data:text/csv;charset=utf-8,\uFEFF' + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
@@ -622,18 +1009,100 @@ export default function OutboundManager({
           </div>
 
           {activeSubTab === 'import' ? (
-            !effectiveOrderType ? (
-              <div className="rounded-xl border border-amber-500/30 bg-[#11141B] p-6 text-center text-sm text-amber-300 font-bold">
-                Pilih jenis order B2B atau ONLINE terlebih dahulu sebelum melakukan import file Outbound Cepat.
+            <div className="bg-[#11141B] rounded-xl p-6 border border-slate-800/60 shadow-md space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-white flex items-center gap-2">
+                    <FileSpreadsheet className="w-5 h-5 text-emerald-400" />
+                    Outbound Upload (Potong Stok Langsung)
+                  </h3>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Kolom Excel/CSV: <span className="text-emerald-400 font-semibold">Barcode · SKU ID · Qty · ED Barang · Nomor Box</span>
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleDownloadOutboundTemplate}
+                    className="inline-flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+                  >
+                    <Download className="w-4 h-4 text-emerald-400" />
+                    <span>Template .xlsx</span>
+                  </button>
+                  <label className="inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 cursor-pointer">
+                    <Upload className="w-4 h-4" />
+                    <span>Upload Excel / CSV</span>
+                    <input type="file" accept=".xlsx,.xls,.csv" onChange={handleOutboundFileUpload} className="hidden" />
+                  </label>
+                </div>
               </div>
-            ) : (
-              <OrderFileImport
-                stock={stock}
-                orderHistory={orderHistory}
-                warehouseId={selectedWarehouseId}
-                defaultOrderType={effectiveOrderType}
-              />
-            )
+
+              {uploadRows.length > 0 && (
+                <div className="space-y-4">
+                  <div className="overflow-x-auto rounded-xl border border-slate-800">
+                    <table className="w-full text-left text-xs border-collapse">
+                      <thead>
+                        <tr className="bg-slate-900/80 text-slate-400 border-b border-slate-800">
+                          <th className="py-2.5 px-3">No Order</th>
+                          <th className="py-2.5 px-3">Customer Name</th>
+                          <th className="py-2.5 px-3">Barcode</th>
+                          <th className="py-2.5 px-3">SKU ID</th>
+                          <th className="py-2.5 px-3">Nama Barang</th>
+                          <th className="py-2.5 px-3">ED Barang</th>
+                          <th className="py-2.5 px-3">Nomor Box</th>
+                          <th className="py-2.5 px-3 text-right">Qty</th>
+                          <th className="py-2.5 px-3 text-right">Stok Tersedia</th>
+                          <th className="py-2.5 px-3 text-center">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/70">
+                        {uploadRows.map((r, idx) => (
+                          <tr key={idx} className="text-slate-200">
+                            <td className="py-2 px-3 font-mono">{r.orderNumber || '-'}</td>
+                            <td className="py-2 px-3">
+                              {r.customerName || '-'}
+                              {r.customerAddress && <div>{r.customerAddress}</div>}
+                              {r.customerPhone && <div className="font-mono">{r.customerPhone}</div>}
+                            </td>
+                            <td className="py-2 px-3 font-mono">{r.barcode || '-'}</td>
+                            <td className="py-2 px-3 font-mono font-bold text-emerald-400">{r.skuId}</td>
+                            <td className="py-2 px-3">{r.skuName}</td>
+                            <td className="py-2 px-3 font-mono">{r.matchedExpDate || r.expiredDate || '-'}</td>
+                            <td className="py-2 px-3 font-mono">{r.boxNumber || '-'}</td>
+                            <td className="py-2 px-3 text-right font-bold">{formatNumber(r.qty)}</td>
+                            <td className="py-2 px-3 text-right">{formatNumber(r.availableQty)}</td>
+                            <td className="py-2 px-3 text-center">
+                              {r.isValid ? (
+                                <span className="text-emerald-400 font-bold">✓ Siap Potong</span>
+                              ) : (
+                                <span className="text-rose-400 font-bold" title={r.error}>✗ {r.error}</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setUploadRows([])}
+                      className="px-4 py-2 rounded-xl text-xs font-bold border border-slate-700 text-slate-300 hover:bg-slate-800 cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                    <button
+                      type="button"
+                      disabled={uploadBusy || uploadRows.some(r => !r.isValid)}
+                      onClick={handleExecuteOutboundUpload}
+                      className="px-5 py-2 rounded-xl text-xs font-extrabold bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 cursor-pointer"
+                    >
+                      {uploadBusy ? 'Memproses...' : 'Proses & Potong Stok Sekarang'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* LEFT COLUMN - BARCODE SCANNING SIMULATOR */}
@@ -998,7 +1467,7 @@ export default function OutboundManager({
                 <Search className="w-4 h-4 absolute left-3 top-3 text-slate-500" />
                 <input
                   type="text"
-                  placeholder="Cari No Dokumen, SKU ID, Nama Barang, Petugas, atau Rak..."
+                  placeholder="Cari No Order, No Dokumen, SKU, Petugas, atau Rak..."
                   value={historySearch}
                   onChange={(e) => setHistorySearch(e.target.value)}
                   className="w-full pl-9 pr-3 py-2 text-xs bg-[#161B25] border border-slate-800 rounded-xl text-white outline-none focus:ring-2 focus:ring-emerald-500 placeholder:text-slate-600"
@@ -1038,6 +1507,11 @@ export default function OutboundManager({
               </div>
             </div>
 
+            <button type="button" onClick={handleExportSelectedOrders} disabled={!selectedHistoryGroups.length}
+              className="px-4 py-2 rounded-xl border border-emerald-500/30 text-xs font-bold flex items-center justify-center gap-2 disabled:opacity-50 shrink-0">
+              <FileSpreadsheet className="w-4 h-4 text-emerald-400" aria-hidden="true" />
+              Export Excel ({selectedHistoryGroups.length})
+            </button>
             {/* Export CSV button */}
             <button
               type="button"
@@ -1067,7 +1541,7 @@ export default function OutboundManager({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/60 text-slate-300">
-                  {filteredQuickHistory.length === 0 ? (
+                  {searchedHistory.length === 0 ? (
                     <tr>
                       <td colSpan={9} className="text-center py-16 text-slate-500">
                         <History className="w-10 h-10 mx-auto stroke-1 mb-2 text-slate-600" />
@@ -1078,7 +1552,52 @@ export default function OutboundManager({
                       </td>
                     </tr>
                   ) : (
-                    filteredQuickHistory.map((item, idx) => (
+                    historyGroups.map(group => {
+                      const actionRows = fullHistoryGroups.get(group.key) || group.rows;
+                      const activeRows = actionRows.filter(row => row.status !== 'Cancelled');
+                      const canChange = canManageHistory && activeRows.length > 0 && activeRows.every(row => !row.shipped && !row.shippedAt);
+                      const openAction = (mode: 'edit' | 'cancel') => {
+                        setOrderActionError('');
+                        setOrderAction({ mode, key: group.key, label: group.label, rows: actionRows });
+                      };
+                      return <React.Fragment key={group.key}>
+                        <tr className="bg-slate-800/25">
+                          <td colSpan={9} className="px-4 py-3">
+                            <div className="flex items-center gap-3">
+                              <input type="checkbox" aria-label={'Pilih ' + group.label} checked={selectedOrders.has(group.key)}
+                                onChange={event => {
+                                  const checked = event.target.checked;
+                                  setSelectedOrders(previous => {
+                                    const next = new Set(previous);
+                                    if (checked) next.add(group.key);
+                                    else next.delete(group.key);
+                                    return next;
+                                  });
+                                }} />
+                              <button type="button" aria-expanded={expandedOrders.has(group.key)}
+                                className="flex flex-1 flex-wrap items-center gap-x-3 gap-y-1 text-left font-semibold"
+                                onClick={() => setExpandedOrders(previous => {
+                                  const next = new Set(previous);
+                                  if (next.has(group.key)) next.delete(group.key);
+                                  else next.add(group.key);
+                                  return next;
+                                })}>
+                                {expandedOrders.has(group.key) ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}
+                                <span>{group.rows[0].orderNumber?.trim() ? 'No Order ' : ''}{group.label}</span>
+                                {group.rows[0].customerName && <span>{group.rows[0].customerName}</span>}
+                                <span className="font-normal">{new Set(group.rows.map(row => row.skuId)).size} SKU</span>
+                                <span>{formatNumber(group.rows.reduce((sum, row) => sum + row.qty, 0))} pcs</span>
+                                <time className="ml-auto font-normal">{formatIsoDateTime(group.rows[0].completedAt || group.rows[0].timestamp)}</time>
+                              </button>
+                              {!activeRows.length && <span className="text-rose-500">Dibatalkan</span>}
+                              {canChange && <>
+                                <button type="button" className="rounded border px-2 py-1" onClick={() => openAction('edit')}>Edit Order</button>
+                                <button type="button" className="rounded border border-rose-500/40 px-2 py-1 text-rose-500" onClick={() => openAction('cancel')}>Cancel Order</button>
+                              </>}
+                            </div>
+                          </td>
+                        </tr>
+                        {expandedOrders.has(group.key) && group.rows.map((item, idx) => (
                       <tr key={item.id || idx} className="hover:bg-slate-800/20 transition-colors">
                         <td className="py-3 px-4 font-mono text-slate-400 whitespace-nowrap">
                           {formatIsoDateTime(item.completedAt || item.timestamp)}
@@ -1088,6 +1607,7 @@ export default function OutboundManager({
                             <Zap className="w-3 h-3 fill-current shrink-0" />
                             {item.referenceNumber}
                           </span>
+                          {item.orderNumber && <span className="block mt-0.5 font-mono text-xs">No Order {item.orderNumber}</span>}
                           {item.batchNumber && (
                             <span className="block text-[10px] text-slate-500 mt-0.5 font-mono">
                               Batch: {item.batchNumber}
@@ -1118,20 +1638,22 @@ export default function OutboundManager({
                         <td className="py-3 px-4 text-center whitespace-nowrap">
                           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
                             <CheckCircle className="w-3 h-3" />
-                            ✓ Stok Terpotong (Selesai Langsung)
+                            {item.status === 'Cancelled' ? 'Dibatalkan' : 'Stok Terpotong (Selesai Langsung)'}
                           </span>
                         </td>
                       </tr>
-                    ))
+                        ))}
+                      </React.Fragment>;
+                    })
                   )}
                 </tbody>
               </table>
             </div>
 
-            {filteredQuickHistory.length > 0 && (
+            {searchedHistory.length > 0 && (
               <div className="p-4 border-t border-slate-800/60 bg-slate-950/40 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-400">
                 <span>
-                  Menampilkan <strong>{filteredQuickHistory.length}</strong> transaksi Outbound Cepat
+                  Menampilkan <strong>{historyGroups.length}</strong> order Outbound Cepat
                 </span>
                 <span className="font-mono">
                   Total kuantitas: <strong className="text-emerald-400 font-bold">{formatNumber(historyStats.totalPcs)}</strong> pcs
@@ -1141,6 +1663,35 @@ export default function OutboundManager({
           </div>
         </div>
       )}
+      {orderAction && <div className="fixed inset-0 z-[150] grid place-items-center bg-black/50 p-4">
+        <form role="dialog" aria-modal="true" aria-labelledby="quick-order-action-title" onSubmit={submitOrderAction}
+          className="w-full max-w-lg max-h-[90dvh] overflow-auto rounded-xl border border-slate-700 bg-[#11141B] p-5 space-y-3">
+          <h2 id="quick-order-action-title" className="font-bold">{orderAction.mode === 'edit' ? 'Edit' : 'Batalkan'} Order {orderAction.label}</h2>
+          {orderAction.mode === 'cancel' ? <>
+            <p className="text-sm">Stok yang sudah dipotong akan dikembalikan ke lokasi asal. Riwayat pembatalan tetap tersimpan.</p>
+            <label className="block text-sm">Alasan pembatalan
+              <textarea name="reason" required minLength={5} maxLength={1000} className="mt-1 w-full rounded border p-2" />
+            </label>
+          </> : <>
+            <p className="text-sm">Edit data pelanggan dan nomor order. SKU, qty, rak, dan ED terkunci setelah stok dipotong.</p>
+            {([
+              ['orderNumber', 'No Order'],
+              ['customerName', 'Customer Name'],
+              ['customerAddress', 'Alamat'],
+              ['customerPhone', 'No HP'],
+            ] as const).map(([key, label]) => <label key={key} className="block text-sm">{label}
+              <input name={key} defaultValue={orderAction.rows.find(row => row[key])?.[key] || ''} className="mt-1 w-full rounded border p-2" />
+            </label>)}
+          </>}
+          {orderActionError && <p role="alert" className="text-sm text-rose-500">{orderActionError}</p>}
+          <div className="flex justify-end gap-2">
+            <button type="button" disabled={orderActionBusy} onClick={() => setOrderAction(null)} className="rounded border px-3 py-2">Tutup</button>
+            <button type="submit" disabled={orderActionBusy} className="rounded bg-blue-600 px-3 py-2 text-white">
+              {orderActionBusy ? 'Memproses?' : orderAction.mode === 'edit' ? 'Simpan Perubahan' : 'Konfirmasi Pembatalan'}
+            </button>
+          </div>
+        </form>
+      </div>}
     </div>
   );
 }

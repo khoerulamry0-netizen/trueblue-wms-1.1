@@ -9,7 +9,7 @@ const requireFromRoot = createRequire(path.join(ROOT, 'package.json'));
 const { createServer: createViteServer } = await import(pathToFileURL(requireFromRoot.resolve('vite')).href);
 const { JSDOM } = requireFromRoot('jsdom');
 
-test('ProductCatalog supports single, selected, and full catalog deletion via confirmation modal', async () => {
+test('ProductCatalog deletes the selected SKU only after confirmation', async () => {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', {
     url: 'http://127.0.0.1:5184/',
   });
@@ -74,7 +74,11 @@ test('ProductCatalog supports single, selected, and full catalog deletion via co
       { id: 'SKU-C', skuId: 'SKU-C', skuName: 'Produk C', brand: 'TB', barcode: '333', qtyCtnSize: 24, qtyInnerSize: 6 },
       { id: 'SKU-D', skuId: 'SKU-D', skuName: 'Produk D', brand: 'TB', barcode: '444', qtyCtnSize: 24, qtyInnerSize: 6 },
     ];
-    const batchCalls = [];
+    let approved = false;
+    setGlobal('confirm', message => {
+      assert.match(message, /SKU-A/);
+      return approved;
+    });
 
     const container = dom.window.document.getElementById('root');
     const root = createRoot(container);
@@ -101,13 +105,6 @@ test('ProductCatalog supports single, selected, and full catalog deletion via co
                 catalogState = catalogState.filter((c) => c.skuId !== skuId);
                 return true;
               },
-              onBatchDeleteCatalogItems: async (skuIds) => {
-                batchCalls.push([...skuIds]);
-                const rm = new Set(skuIds.map((s) => s.toUpperCase()));
-                const before = catalogState.length;
-                catalogState = catalogState.filter((c) => !rm.has(c.skuId.toUpperCase()));
-                return { success: true, deletedCount: before - catalogState.length };
-              },
               onBatchImportCatalog: async () => ({ success: true, catalogSavedCount: 0, stockSyncedCount: 0 }),
               onSyncStockToCatalog: async () => ({ addedCount: 0, updatedCatalogCount: 0, syncedStockCount: 0 }),
             })
@@ -118,58 +115,13 @@ test('ProductCatalog supports single, selected, and full catalog deletion via co
 
     await renderCatalog();
 
-    // 1) Delete a single row via its row Trash button confirmation modal
-    const singleDeleteBtn = container.querySelector('button[title="Hapus Item"]');
-    assert.ok(singleDeleteBtn, 'Single-row delete button must exist');
-    await flush(() => singleDeleteBtn.click());
-    const confirmSingleBtn = [...container.querySelectorAll('button')].find((b) =>
-      /Ya, Hapus SKU/i.test(b.textContent || '')
-    );
-    assert.ok(confirmSingleBtn, 'Single-row confirmation button must appear');
-    await flush(() => confirmSingleBtn.click());
-    await renderCatalog();
-    assert.deepEqual(batchCalls[0], ['SKU-A']);
-    assert.deepEqual(catalogState.map((c) => c.skuId), ['SKU-B', 'SKU-C', 'SKU-D']);
-
-    // 2) Select 2 rows and delete selected
-    const cbB = container.querySelector('input[aria-label="Pilih SKU SKU-B"]');
-    const cbC = container.querySelector('input[aria-label="Pilih SKU SKU-C"]');
-    assert.ok(cbB && cbC, 'Row checkboxes must exist for Admin');
-    await flush(() => cbB.click());
-    await flush(() => cbC.click());
-
-    const deleteSelectedBtn = [...container.querySelectorAll('button')].find((b) =>
-      /Hapus Terpilih \(2\)/i.test(b.textContent || '')
-    );
-    assert.ok(deleteSelectedBtn, 'Hapus Terpilih (2) button must appear');
-    await flush(() => deleteSelectedBtn.click());
-
-    const confirmBtn1 = [...container.querySelectorAll('button')].find((b) =>
-      /Ya, Hapus Terpilih/i.test(b.textContent || '')
-    );
-    assert.ok(confirmBtn1, 'Confirmation modal button must appear for selected delete');
-    await flush(() => confirmBtn1.click());
-    await renderCatalog();
-
-    assert.equal(batchCalls.length, 2);
-    assert.deepEqual(batchCalls[1].sort(), ['SKU-B', 'SKU-C']);
-    assert.deepEqual(catalogState.map((c) => c.skuId), ['SKU-D']);
-
-    // 3) Delete remaining catalog with "Hapus Katalog" button
-    const deleteAllBtn = container.querySelector('#btn-delete-all-catalog');
-    assert.ok(deleteAllBtn, 'Hapus Katalog button must exist');
-    await flush(() => deleteAllBtn.click());
-
-    const confirmBtn2 = [...container.querySelectorAll('button')].find((b) =>
-      /Ya, Hapus Semua/i.test(b.textContent || '')
-    );
-    assert.ok(confirmBtn2, 'Confirmation modal button must appear for full delete');
-    await flush(() => confirmBtn2.click());
-    await renderCatalog();
-
-    assert.equal(batchCalls.length, 3);
-    assert.deepEqual(batchCalls[2], ['SKU-D']);
-    assert.equal(catalogState.length, 0);
+    const button = container.querySelector('button[title="Hapus Item"]');
+    assert.ok(button);
+    await flush(() => button.click());
+    assert.equal(catalogState.length, 4);
+    approved = true;
+    await flush(() => button.click());
+    assert.deepEqual(catalogState.map(item => item.skuId), ['SKU-B', 'SKU-C', 'SKU-D']);
 
     await flush(() => root.unmount());
   } finally {

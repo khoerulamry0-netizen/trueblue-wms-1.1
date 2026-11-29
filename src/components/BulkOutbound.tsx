@@ -7,11 +7,8 @@ import type { ScanProgress } from '../utils/serverScanRpc';
 import type {OrderIssueReportInput, OrderSessionData, OrderSessionResult} from '../utils/orderSession';
 import { useLanguage } from '../i18n/LanguageContext';
 import React, { useState, useMemo, useRef } from 'react';
-import { createPortal } from 'react-dom';
-import { CatalogItem, StockItem, OutboundItem, Warehouse, ChannelOperationType } from '../types';
-import { buildBundleMap, expandManualEntriesForBundles } from '../utils/bundleExplode';
+import { StockItem, OutboundItem, Warehouse, ChannelOperationType } from '../types';
 import UnassignedOrdersBanner from './UnassignedOrdersBanner';
-import ShippingReceiptModal, { type ShippingOrderData } from './ShippingReceiptModal';
 import { resolveOrderType } from '../utils/orderType';
 import { 
   formatNumber, 
@@ -53,7 +50,6 @@ import {
   ShieldAlert,
   Unlock,
   Calendar,
-  Boxes,
   CheckCheck,
   Zap,
   RotateCcw,
@@ -63,6 +59,8 @@ import {
 } from 'lucide-react';
 import { findSkuId, getBarcodeForSku, BARCODE_MAP } from '../data/barcodeMap';
 import HistoryOrder from './HistoryOrder';
+import BoxReceiptButtons from './BoxReceiptButtons';
+import { nextPackingBoxNumber } from '../utils/orderReceipt';
 import OrderFileImport from './OrderFileImport';
 import BatchPickingModal from './BatchPickingModal';
 import OrderIssueModal from './OrderIssueModal';
@@ -80,7 +78,6 @@ interface BulkOutboundProps {
   allowedModes?: ('create' | 'pick' | 'validate' | 'history')[];
   channelMode?: ChannelOperationType;
   stock: StockItem[];
-  catalog?: CatalogItem[];
   warehouses?: Warehouse[];
   onProcessOutbound: (items: Omit<OutboundItem, 'id' | 'timestamp'>[]) => Promise<boolean>;
   currentUser?: { username: string; role: string; fullName: string } | null;
@@ -96,6 +93,7 @@ interface BulkOutboundProps {
     refNum: string,
     sessionData: OrderSessionData
   ) => Promise<OrderSessionResult | false>;
+  onUpdateOrdersShipped?: (orderRefs: string[], manifestInfo: any, isCancelled?: boolean) => Promise<boolean>;
   onAssignOrderType?: (assignments: Array<{ id?: string; referenceNumber?: string; orderType: ChannelOperationType }>) => Promise<boolean>;
 }
 
@@ -105,9 +103,6 @@ interface ParsedRow {
   originalText: string;
   isValid: boolean;
   error?: string;
-  bundleSku?: string;
-  bundleName?: string;
-  bundleQty?: number;
   allocatedLines: {
     location: string;
     expiredDate: string;
@@ -117,7 +112,6 @@ interface ParsedRow {
 
 export default function BulkOutbound({ 
   stock = [], 
-  catalog = [],
   warehouses = [],
   onProcessOutbound,
   currentUser,
@@ -130,6 +124,7 @@ export default function BulkOutbound({
   onClearAllOrderHistory,
   onBatchEditExpiredDate,
   onUpdateOrderSession,
+  onUpdateOrdersShipped,
   onAssignOrderType,
   channelMode,
   initialMode,
@@ -139,7 +134,6 @@ export default function BulkOutbound({
   const [inputText, setInputText] = useState('');
   const [refNumber, setRefNumber] = useState(`OUT-BULK-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.floor(100 + Math.random() * 900)}`);
   const [orderNumber, setOrderNumber] = useState('');
-  const [batchNumberInput, setBatchNumberInput] = useState('');
   const [noPo, setNoPo] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [parsedRows, setParsedRows] = useState<ParsedRow[]>([]);
@@ -237,17 +231,10 @@ export default function BulkOutbound({
 
   // Active packing validation session states
   const [activePackingRef, setActivePackingRef] = useState<string | null>(null);
-  const lastB2bReceiptStorageKey = `wms_b2b_last_receipt_${getActiveBranch() || 'CENTER'}_${currentUser?.username || 'packer'}`;
-  const [receiptOrder, setReceiptOrder] = useState<ShippingOrderData | null>(null);
-  const [lastPackedReceipt, setLastPackedReceipt] = useState<ShippingOrderData | null>(() => {
-    try {
-      const saved = localStorage.getItem(`wms_b2b_last_receipt_${getActiveBranch() || 'CENTER'}_${currentUser?.username || 'packer'}`);
-      return saved ? (JSON.parse(saved) as ShippingOrderData) : null;
-    } catch {
-      return null;
-    }
-  });
-  const [autoPrintReceipt, setAutoPrintReceipt] = useState<boolean>(true);
+  const [lastPackedOrder, setLastPackedOrder] = useState<any | null>(null);
+  const [activeBox, setActiveBox] = useState('BOX-001');
+  const packingBoxes = useRef<Record<string, NonNullable<OutboundItem['packingBoxes']>>>({});
+  const usesPackingBoxes = channelMode === 'B2B' && !SERVER_SCAN_ENABLED;
   const [packingScannedQty, setPackingScannedQty] = useState<{ [itemId: string]: number }>({});
   const [packingScanError, setPackingScanError] = useState<string | null>(null);
   const [packingScanSuccess, setPackingScanSuccess] = useState<string | null>(null);
@@ -263,6 +250,9 @@ export default function BulkOutbound({
   const packingBusyRef = useRef(false);
   const packingControllers = useRef(new Map<string, ReturnType<typeof createScanServerSession>>());
 
+  // Iframe check and clipboard states
+  const [isInIframe, setIsInIframe] = useState(false);
+  const [copiedReceipt, setCopiedReceipt] = useState(false);
   const [showBatchPickingModal, setShowBatchPickingModal] = useState(false);
 
   // Custom dialogs state for browser confirm block bypass
@@ -328,53 +318,78 @@ export default function BulkOutbound({
     }
   };
 
-  const buildB2bShippingReceipt = (ord: {
-    referenceNumber: string;
-    orderNumber?: string;
-    noPo?: string;
-    customerName?: string;
-    timestamp?: string;
-    items: OutboundItem[];
-    totalQty?: number;
-    pickingBy?: string;
-  }): ShippingOrderData => {
-    const items = [...(ord.items || [])].sort(
-      (a, b) => getLocationRank(a.location || '') - getLocationRank(b.location || '')
-    );
-    const first = items[0];
-    const pickField = (getter: (item: OutboundItem) => string | undefined) => {
-      for (const row of items) {
-        const val = getter(row)?.trim();
-        if (val && val !== '-') return val;
-      }
-      return undefined;
-    };
-    return {
-      branchId: getActiveBranch(),
-      referenceNumber: ord.referenceNumber,
-      orderNumber: ord.orderNumber || first?.orderNumber,
-      orderId: (first as any)?.orderId || ord.orderNumber || ord.referenceNumber,
-      noPo: ord.noPo || pickField((i) => i.noPo),
-      customerName: ord.customerName || pickField((i) => i.customerName) || 'Pelanggan',
-      customerAddress: pickField((i) => i.customerAddress),
-      customerPhone: pickField((i) => i.customerPhone),
-      batchNumber: pickField((i) => i.batchNumber) || first?.batchNumber,
-      courier: (first as any)?.courier,
-      trackingNumber: (first as any)?.trackingNumber,
-      timestamp: ord.timestamp || first?.completedAt || first?.pickedAt || first?.timestamp || new Date().toISOString(),
-      items: items.map((it) => ({
-        id: it.id,
-        skuId: it.skuId,
-        skuName: it.skuName || it.skuId,
-        location: it.location,
-        expiredDate: it.expiredDate,
-        qty: it.qty,
-      })),
-      totalQty: ord.totalQty ?? items.reduce((sum, it) => sum + Number(it.qty || 0), 0),
-      packerName: currentUser?.fullName || currentUser?.username || pickField((i) => i.packedBy) || 'Packer Staff',
-      pickerName: ord.pickingBy || pickField((i) => i.pickedBy) || pickField((i) => i.pickingBy) || 'Picker Staff',
-      inputByName: pickField((i) => i.createdBy),
-    };
+  React.useEffect(() => {
+    try {
+      setIsInIframe(window.self !== window.top);
+    } catch (e) {
+      setIsInIframe(true);
+    }
+  }, []);
+
+  const handleCopyReceipt = () => {
+    if (!lastPackedOrder) return;
+    const dateStr = new Date().toLocaleString('id-ID');
+    const itemsText = lastPackedOrder.items.map((item: any) => 
+      `- ${item.skuId} (${item.skuName}) | Rak: ${item.location} | Exp: ${item.expiredDate} | Qty: ${item.qty} pcs`
+    ).join('\n');
+
+    const receiptText = `==================================
+RESI OUTBOUND / PACKING SLIP
+INVENTORY WAREHOUSE OFFLINE
+Tanggal: ${dateStr}
+==================================
+No. Referensi : ${lastPackedOrder.referenceNumber}
+No. Order     : ${lastPackedOrder.orderNumber || '-'}
+No. PO        : ${lastPackedOrder.noPo || '-'}
+Customer      : ${lastPackedOrder.customerName || 'N/A'}
+Packer        : ${currentUser?.fullName || 'Simulated Packer'}
+Status        : 100% VERIFIED
+----------------------------------
+DETAIL BARANG:
+${itemsText}
+----------------------------------
+TOTAL QTY     : ${lastPackedOrder.totalQty} pcs
+==================================`;
+
+    navigator.clipboard.writeText(receiptText);
+    setCopiedReceipt(true);
+    setTimeout(() => setCopiedReceipt(false), 2500);
+  };
+
+  const handleDownloadReceipt = () => {
+    if (!lastPackedOrder) return;
+    const dateStr = new Date().toLocaleString('id-ID');
+    const itemsText = lastPackedOrder.items.map((item: any) => 
+      `- ${item.skuId} (${item.skuName}) | Rak: ${item.location} | Exp: ${item.expiredDate} | Qty: ${item.qty} pcs`
+    ).join('\n');
+
+    const receiptText = `==================================
+RESI OUTBOUND / PACKING SLIP
+INVENTORY WAREHOUSE OFFLINE
+Tanggal: ${dateStr}
+==================================
+No. Referensi : ${lastPackedOrder.referenceNumber}
+No. Order     : ${lastPackedOrder.orderNumber || '-'}
+No. PO        : ${lastPackedOrder.noPo || '-'}
+Customer      : ${lastPackedOrder.customerName || 'N/A'}
+Packer        : ${currentUser?.fullName || 'Simulated Packer'}
+Status        : 100% VERIFIED
+----------------------------------
+DETAIL BARANG:
+${itemsText}
+----------------------------------
+TOTAL QTY     : ${lastPackedOrder.totalQty} pcs
+==================================`;
+
+    const blob = new Blob([receiptText], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Resi_${lastPackedOrder.referenceNumber}.txt`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   // New Barcode Scan states
@@ -454,7 +469,7 @@ export default function BulkOutbound({
     });
 
     return Object.values(groups).sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-  }, [orderHistory, channelMode]);
+  }, [orderHistory]);
 
   // Riwayat order reguler (mengecualikan transaksi Outbound Cepat agar tidak tercampur & mengikuti kanal aktif)
   const regularOrderHistory = useMemo(() => {
@@ -649,9 +664,15 @@ export default function BulkOutbound({
           packingStartedAt: new Date().toISOString()
         }).catch(() => {});
       }
+      const savedBoxes = usesPackingBoxes ? Object.fromEntries(ord.items.flatMap(item =>
+        item.packingBoxes?.length && item.packingBoxes.reduce((sum, box) => sum + box.qty, 0) === item.qty
+          ? [[item.id, item.packingBoxes] as const] : []
+      )) : {};
+      setActiveBox(Object.values(savedBoxes).flat().at(-1)?.boxNumber || 'BOX-001');
       setActivePackingRef(ref);
       setPackingTask({ branch: getActiveBranch(), actor: myName, reference: ref, basket: ord.items[0]?.basketNumber?.trim() || '-' });
-      setPackingScannedQty({});
+      packingBoxes.current = savedBoxes;
+      setPackingScannedQty(Object.fromEntries(Object.entries(savedBoxes).map(([id, boxes]) => [id, boxes.reduce((sum, box) => sum + box.qty, 0)])));
       setPackingScanError(null);
       setPackingScanSuccess(null);
       setPackingManualCode('');
@@ -686,6 +707,7 @@ export default function BulkOutbound({
   };
   const cancelPacking = () => {
     if (packingBusyRef.current) return;
+    if (packingBusyRef.current) return;
     if (activePackingRef && onUpdateOrderSession) {
       onUpdateOrderSession(activePackingRef, {
         packingBy: null,
@@ -694,6 +716,7 @@ export default function BulkOutbound({
     }
     setActivePackingRef(null);
     setPackingTask(null);
+    packingBoxes.current = {};
     setPackingScannedQty({});
     setPackingScanError(null);
     setPackingScanSuccess(null);
@@ -748,6 +771,38 @@ export default function BulkOutbound({
     executeConfirmPicking();
   };
 
+  const allocatePackingBox = (items: OutboundItem[], target: number): boolean => {
+    const box = activeBox.trim().toUpperCase();
+    if (!/^[A-Z0-9][A-Z0-9._-]{0,39}$/.test(box)) {
+      setPackingScanError('Isi No Box aktif dengan maksimal 40 karakter (huruf, angka, titik, garis atau strip).');
+      return false;
+    }
+    const next = { ...packingBoxes.current };
+    const totalFor = (item: OutboundItem) => (next[item.id] || []).reduce((sum, entry) => sum + entry.qty, 0);
+    let difference = target - items.reduce((sum, item) => sum + totalFor(item), 0);
+    if (target === 0) {
+      for (const item of items) delete next[item.id];
+    } else {
+      for (const item of items) {
+        if (!difference) break;
+        const boxes = next[item.id] || [];
+        const current = boxes.find(entry => entry.boxNumber === box)?.qty || 0;
+        const change = difference > 0 ? Math.min(difference, item.qty - totalFor(item)) : -Math.min(-difference, current);
+        if (!change) continue;
+        next[item.id] = [...boxes.filter(entry => entry.boxNumber !== box),
+          ...(current + change > 0 ? [{ boxNumber: box, qty: current + change }] : [])];
+        difference -= change;
+      }
+      if (difference) {
+        setPackingScanError('Kurangi qty dari box asalnya, atau reset SKU untuk mengulang pembagian.');
+        return false;
+      }
+    }
+    packingBoxes.current = next;
+    setPackingScannedQty(Object.fromEntries(Object.entries(next).map(([id, boxes]) => [id, boxes.reduce((sum, entry) => sum + entry.qty, 0)])));
+    return true;
+  };
+
   const handlePackingScan = async (scannedText: string, qtyToAdd: number = 1) => {
     if (packingBusyRef.current) return;
     const barcode = scannedText.trim();
@@ -771,7 +826,9 @@ export default function BulkOutbound({
       }
 
       const totalItemQty = matchingItems.reduce((sum, item) => sum + item.qty, 0);
-      const currentScannedTotal = matchingItems.reduce((sum, item) => sum + (packingScannedQty[item.id] || 0), 0);
+      const currentScannedTotal = matchingItems.reduce((sum, item) => sum + (usesPackingBoxes
+        ? (packingBoxes.current[item.id] || []).reduce((qty, box) => qty + box.qty, 0)
+        : (packingScannedQty[item.id] || 0)), 0);
       const remainingNeeded = totalItemQty - currentScannedTotal;
 
       if (remainingNeeded <= 0) {
@@ -784,7 +841,8 @@ export default function BulkOutbound({
       const actualAdd = Math.min(Math.max(1, qtyToAdd), remainingNeeded);
       let toDistribute = actualAdd;
 
-      setPackingScannedQty(prev => {
+      if (usesPackingBoxes && !allocatePackingBox(matchingItems, currentScannedTotal + actualAdd)) return;
+      if (!usesPackingBoxes) setPackingScannedQty(prev => {
         const next = { ...prev };
         for (const item of matchingItems) {
           if (toDistribute <= 0) break;
@@ -823,11 +881,13 @@ export default function BulkOutbound({
   };
 
   const handleSetSkuQuantity = (items: OutboundItem[], targetQty: number) => {
+    if (packingBusyRef.current) return;
     const totalOrderQty = items.reduce((sum, i) => sum + i.qty, 0);
     const clampedQty = Math.max(0, Math.min(targetQty, totalOrderQty));
     let remainingToSet = clampedQty;
 
-    setPackingScannedQty(prev => {
+    if (usesPackingBoxes && !allocatePackingBox(items, clampedQty)) return;
+    if (!usesPackingBoxes) setPackingScannedQty(prev => {
       const next = { ...prev };
       for (const item of items) {
         const take = Math.min(remainingToSet, item.qty);
@@ -845,6 +905,7 @@ export default function BulkOutbound({
   };
 
   const handleValidateAllSkus = () => {
+    if (packingBusyRef.current) return;
     const activeOrder = pendingOrders.find(ord => ord.referenceNumber === activePackingRef);
     if (!activeOrder) return;
 
@@ -853,13 +914,17 @@ export default function BulkOutbound({
       nextScanned[item.id] = item.qty;
     });
 
-    setPackingScannedQty(nextScanned);
+    if (usesPackingBoxes) {
+      for (const item of activeOrder.items) if (!allocatePackingBox([item], item.qty)) return;
+    } else setPackingScannedQty(nextScanned);
     setPackingScanSuccess(`✓ Mode B2B: Seluruh SKU order ${activePackingRef} divalidasi 100% (${activeOrder.totalQty} pcs).`);
     setPackingScanError(null);
     triggerBeep();
   };
 
   const handleResetAllSkus = () => {
+    if (packingBusyRef.current) return;
+    packingBoxes.current = {};
     setPackingScannedQty({});
     setPackingScanSuccess('Status validasi scan dikosongkan kembali ke 0 pcs.');
     setPackingScanError(null);
@@ -873,43 +938,34 @@ export default function BulkOutbound({
     finally { packingBusyRef.current = false; setPackingBusy(false); }
   };
   const confirmPackingCompleted = async () => {
+    if (packingBusyRef.current) return;
     if (!SERVER_SCAN_ENABLED) {
       const ref = packingTask?.reference;
       const activeOrder = ref ? pendingOrders.find(ord => ord.referenceNumber === ref) : undefined;
-      if (!activeOrder || !activeOrder.items?.length) {
+      if (!activeOrder || !activeOrder.items?.length || !activeOrder.items.every((item: OutboundItem) => (packingScannedQty[item.id] || 0) >= item.qty)) {
         setPackingScanSuccess(null);
-        setPackingScanError('Order pending tidak ditemukan atau sudah selesai diproses.');
-        triggerErrorSound();
-        return;
-      }
-      if (!activeOrder.items.every((item: OutboundItem) => (packingScannedQty[item.id] || 0) >= item.qty)) {
-        setPackingScanSuccess(null);
-        setPackingScanError('❌ Validasi scan barang belum lengkap 100%! Selesaikan scan seluruh barcode SKU terlebih dahulu.');
+        setPackingScanError(scanServerUnavailable);
         triggerErrorSound();
         return;
       }
       if (!onEditOrderHistoryBatch) return;
-      const nowIso = new Date().toISOString();
-      const packerName = currentUser?.fullName || currentUser?.username || 'Packer Staff';
       const updatedItems = activeOrder.items.map((item: OutboundItem) => ({
         ...item,
         status: 'Completed' as const,
         scanned: true,
-        packedBy: packerName,
-        packedAt: nowIso,
+        ...(usesPackingBoxes ? { packingBoxes: packingBoxes.current[item.id] || [] } : {}),
       }));
-      const orderToPrint = buildB2bShippingReceipt({ ...activeOrder, items: updatedItems });
-      const success = await onEditOrderHistoryBatch(ref, updatedItems, false);
+      packingBusyRef.current = true;
+      setPackingBusy(true);
+      const success = await onEditOrderHistoryBatch(ref, updatedItems, false).finally(() => {
+        packingBusyRef.current = false;
+        setPackingBusy(false);
+      });
       if (success) {
-        setLastPackedReceipt(orderToPrint);
-        try {
-          localStorage.setItem(lastB2bReceiptStorageKey, JSON.stringify(orderToPrint));
-        } catch {
-          // ignore
-        }
-        setReceiptOrder(orderToPrint);
+        setLastPackedOrder({ ...activeOrder, items: updatedItems });
         setActivePackingRef(null);
         setPackingTask(null);
+        packingBoxes.current = {};
         setPackingScannedQty({});
         setPackingFinished(true);
         setPackingScanSuccess('✓ Validasi Packing & Scan selesai. Status dokumen diubah ke Completed.');
@@ -1048,111 +1104,93 @@ export default function BulkOutbound({
         return;
       }
 
-      const bundleLookup = buildBundleMap(catalog);
-      const expandedEntries = expandManualEntriesForBundles(
-        [{ skuId, qty, originalText: trimmed }],
-        bundleLookup
+      // Check matches from allocatable stock pool
+      const matches = stockClone.filter(item => 
+        item.skuId.toLowerCase() === skuId.toLowerCase() && item.qty > 0
       );
 
-      expandedEntries.forEach(entry => {
-        const targetSkuId = entry.skuId;
-        const targetQty = entry.qty;
-        const bundleMeta = entry.bundleSku
-          ? { bundleSku: entry.bundleSku, bundleName: entry.bundleName, bundleQty: entry.bundleQty }
-          : {};
+      const physicalMatches = stock.filter(item => 
+        (item.warehouseId || 'WH-CENTRAL').toUpperCase() === activeWh &&
+        item.skuId.toLowerCase() === skuId.toLowerCase() && item.qty > 0
+      );
+      const totalPhysical = physicalMatches.reduce((sum, item) => sum + item.qty, 0);
+      const lockedForSku = lockedStockSummary.byWarehouseSku.get(`${activeWh}__${skuId.toUpperCase()}`) || 0;
 
-        // Check matches from allocatable stock pool
-        const matches = stockClone.filter(item => 
-          item.skuId.toLowerCase() === targetSkuId.toLowerCase() && item.qty > 0
-        );
-
-        const physicalMatches = stock.filter(item => 
-          (item.warehouseId || 'WH-CENTRAL').toUpperCase() === activeWh &&
-          item.skuId.toLowerCase() === targetSkuId.toLowerCase() && item.qty > 0
-        );
-        const totalPhysical = physicalMatches.reduce((sum, item) => sum + item.qty, 0);
-        const lockedForSku = lockedStockSummary.byWarehouseSku.get(`${activeWh}__${targetSkuId.toUpperCase()}`) || 0;
-
-        if (matches.length === 0) {
-          let errorMsg = `SKU "${targetSkuId}" tidak memiliki stok aktif di gudang terpilih (${activeWh}) atau tidak terdaftar.`;
-          if (totalPhysical > 0 && lockedForSku > 0) {
-            errorMsg = `SKU "${targetSkuId}" memiliki stok fisik (${totalPhysical} pcs) namun seluruhnya sedang TERKUNCI oleh order pending (${lockedForSku} pcs).`;
-          }
-
-          newParsedRows.push({
-            skuId: targetSkuId,
-            qty: targetQty,
-            originalText: trimmed,
-            isValid: false,
-            error: errorMsg,
-            ...bundleMeta,
-            allocatedLines: []
-          });
-          return;
-        }
-
-        const safeAllocatableLocations = matches
-          .sort((a, b) => {
-            const dateDiff = parseDateForSort(a.expiredDate).getTime() - parseDateForSort(b.expiredDate).getTime();
-            if (dateDiff !== 0) return dateDiff;
-            return getLocationRank(a.location) - getLocationRank(b.location);
-          });
-
-        if (safeAllocatableLocations.length === 0) {
-          newParsedRows.push({
-            skuId: targetSkuId,
-            qty: targetQty,
-            originalText: trimmed,
-            isValid: false,
-            error: `SKU "${targetSkuId}" tidak memiliki stok aktif di lokasi manapun.`,
-            ...bundleMeta,
-            allocatedLines: []
-          });
-          return;
-        }
-
-        const totalAvailable = safeAllocatableLocations.reduce((sum, item) => sum + item.qty, 0);
-        if (targetQty > totalAvailable) {
-          let errorMsg = `Stok bersih tidak mencukupi! Diminta: ${targetQty} pcs, Tersedia: ${totalAvailable} pcs.`;
-          if (lockedForSku > 0) {
-            errorMsg = `Stok bebas tidak mencukupi! Diminta: ${targetQty} pcs, Tersedia bebas: ${totalAvailable} pcs (Total Fisik: ${totalPhysical} pcs, Terkunci Order Lain: ${lockedForSku} pcs).`;
-          }
-
-          newParsedRows.push({
-            skuId: targetSkuId,
-            qty: targetQty,
-            originalText: trimmed,
-            isValid: false,
-            error: errorMsg,
-            ...bundleMeta,
-            allocatedLines: []
-          });
-          return;
-        }
-
-        let remainingToAllocate = targetQty;
-        const allocated: { location: string; expiredDate: string; qtyAllocated: number }[] = [];
-
-        for (const locItem of safeAllocatableLocations) {
-          if (remainingToAllocate <= 0) break;
-          const take = Math.min(remainingToAllocate, locItem.qty);
-          allocated.push({
-            location: locItem.location,
-            expiredDate: locItem.expiredDate,
-            qtyAllocated: take
-          });
-          locItem.qty -= take;
-          remainingToAllocate -= take;
+      if (matches.length === 0) {
+        let errorMsg = `SKU "${skuId}" tidak memiliki stok aktif di gudang terpilih (${activeWh}) atau tidak terdaftar.`;
+        if (totalPhysical > 0 && lockedForSku > 0) {
+          errorMsg = `SKU "${skuId}" memiliki stok fisik (${totalPhysical} pcs) namun seluruhnya sedang TERKUNCI oleh order pending (${lockedForSku} pcs).`;
         }
 
         newParsedRows.push({
-          skuId: targetSkuId,
-          qty: targetQty,
+          skuId,
+          qty,
           originalText: trimmed,
-          isValid: true,
-          ...bundleMeta,
-          allocatedLines: allocated
+          isValid: false,
+          error: errorMsg,
+          allocatedLines: []
         });
+        return;
+      }
+
+      const safeAllocatableLocations = matches
+        .sort((a, b) => {
+          const dateDiff = parseDateForSort(a.expiredDate).getTime() - parseDateForSort(b.expiredDate).getTime();
+          if (dateDiff !== 0) return dateDiff;
+          return getLocationRank(a.location) - getLocationRank(b.location);
+        });
+
+      if (safeAllocatableLocations.length === 0) {
+        newParsedRows.push({
+          skuId,
+          qty,
+          originalText: trimmed,
+          isValid: false,
+          error: `SKU "${skuId}" tidak memiliki stok aktif di lokasi manapun.`,
+          allocatedLines: []
+        });
+        return;
+      }
+
+      const totalAvailable = safeAllocatableLocations.reduce((sum, item) => sum + item.qty, 0);
+      if (qty > totalAvailable) {
+        let errorMsg = `Stok bersih tidak mencukupi! Diminta: ${qty} pcs, Tersedia: ${totalAvailable} pcs.`;
+        if (lockedForSku > 0) {
+          errorMsg = `Stok bebas tidak mencukupi! Diminta: ${qty} pcs, Tersedia bebas: ${totalAvailable} pcs (Total Fisik: ${totalPhysical} pcs, Terkunci Order Lain: ${lockedForSku} pcs).`;
+        }
+
+        newParsedRows.push({
+          skuId,
+          qty,
+          originalText: trimmed,
+          isValid: false,
+          error: errorMsg,
+          allocatedLines: []
+        });
+        return;
+      }
+
+      let remainingToAllocate = qty;
+      const allocated: { location: string; expiredDate: string; qtyAllocated: number }[] = [];
+
+      for (const locItem of safeAllocatableLocations) {
+        if (remainingToAllocate <= 0) break;
+        const take = Math.min(remainingToAllocate, locItem.qty);
+        allocated.push({
+          location: locItem.location,
+          expiredDate: locItem.expiredDate,
+          qtyAllocated: take
+        });
+        locItem.qty -= take;
+        remainingToAllocate -= take;
+      }
+
+      newParsedRows.push({
+        skuId,
+        qty,
+        originalText: trimmed,
+        isValid: true,
+        allocatedLines: allocated
       });
     });
 
@@ -1289,7 +1327,7 @@ export default function BulkOutbound({
 
   const handleUpdateAllocation = (rowIndex: number, lineIndex: number, newLocation: string, newExpiredDate: string) => {
     if (!isStockPickable({ location: newLocation, expiredDate: newExpiredDate, status: getExpiredStatus(newExpiredDate) })) {
-      alert(`⚠️ LOKASI TIDAK LAYAK PICK:\nLokasi "${newLocation}" (Exp: ${newExpiredDate}) berstatus Rusak/Expired/Karantina/Transit dan tidak dapat dialokasikan untuk outbound.`);
+      alert(`⚠️ LOKASI TIDAK LAYAK PICK:\nLokasi "${newLocation}" (Exp: ${newExpiredDate}) berstatus Rusak/Expired/Karantina/Buffer dan tidak dapat dialokasikan untuk outbound.`);
       return;
     }
 
@@ -1360,7 +1398,6 @@ export default function BulkOutbound({
 
   const handleClear = () => {
     setInputText('');
-    setBatchNumberInput('');
     setParsedRows([]);
     setScannedItems([]);
     setScannedItemsError(null);
@@ -1389,13 +1426,12 @@ export default function BulkOutbound({
           scanned: !requirePacking, // if immediate, marked as scanned
           status: requirePacking ? 'Pending' : 'Completed',
           picked: !requirePacking,
-          batchNumber: batchNumberInput.trim() || refNumber,
+          batchNumber: refNumber,
           warehouseId: targetWarehouseId,
           ...(channelMode ? {
             orderType: channelMode,
             orderSource: channelMode === 'ONLINE' ? 'MANUAL_ONLINE' : 'MANUAL_B2B',
           } : {}),
-          ...(row.bundleSku ? { bundleSku: row.bundleSku, bundleQty: row.bundleQty } : {}),
         };
         if (orderNumber.trim()) outItem.orderNumber = orderNumber.trim();
         if (noPo.trim()) outItem.noPo = noPo.trim();
@@ -1408,7 +1444,6 @@ export default function BulkOutbound({
     if(!await onProcessOutbound(outboundItemsToProcess))return;
     handleClear();
     setOrderNumber('');
-    setBatchNumberInput('');
     setNoPo('');
     setCustomerName('');
     setRefNumber(`OUT-BULK-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${Math.floor(100 + Math.random() * 900)}`);
@@ -1631,7 +1666,6 @@ export default function BulkOutbound({
       {['Administrator', 'Admin'].includes(currentUser?.role || '') && (
         <OrderFileImport
           stock={stock}
-          catalog={catalog}
           orderHistory={orderHistory}
           warehouseId={selectedWarehouseId || 'WH-CENTRAL'}
           defaultOrderType={channelMode}
@@ -1669,7 +1703,7 @@ export default function BulkOutbound({
             </h3>
             
             <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3">
                 <div>
                   <label className="block text-[10px] font-bold text-slate-400 uppercase mb-1">Order Number</label>
                   <input
@@ -1678,19 +1712,6 @@ export default function BulkOutbound({
                     value={orderNumber}
                     onChange={(e) => setOrderNumber(e.target.value)}
                     className="w-full px-3 py-1.5 text-xs bg-[#161B25] border border-slate-800 text-slate-200 rounded-lg focus:ring-1 focus:ring-emerald-500 focus:border-emerald-500 outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-bold text-indigo-400 uppercase mb-1 flex items-center gap-1">
-                    <Boxes className="w-3 h-3" />
-                    <span>{language === 'en' ? 'Batch Number' : 'Nomor Batch'}</span>
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Contoh: BATCH-OCT-01 (Opsional)"
-                    value={batchNumberInput}
-                    onChange={(e) => setBatchNumberInput(e.target.value)}
-                    className="w-full px-3 py-1.5 text-xs bg-[#161B25] border border-indigo-500/30 text-indigo-200 rounded-lg focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500 outline-none font-mono"
                   />
                 </div>
               </div>
@@ -1920,15 +1941,6 @@ export default function BulkOutbound({
                           <span className={`font-mono font-bold px-2 py-0.5 rounded text-xs ${row.isValid ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'}`}>
                             {row.skuId}
                           </span>
-                          {row.bundleSku && (
-                            <span
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-[10px] font-bold text-violet-300"
-                              title={row.bundleName ? `Dari paket bundling ${row.bundleName}` : undefined}
-                            >
-                              <Layers className="w-3 h-3 text-violet-400" />
-                              Bundling: {row.bundleSku}{row.bundleQty ? ` ×${row.bundleQty}` : ''}
-                            </span>
-                          )}
                           <span className="text-slate-400 font-mono">Diminta: <strong className="text-white">{row.qty}</strong> pcs</span>
                           {row.isValid && hasUnder24 && (
                             <span className="flex items-center gap-1 text-[10px] bg-amber-500/10 text-amber-400 border border-amber-500/20 font-extrabold px-1.5 py-0.5 rounded-md animate-pulse">
@@ -2870,28 +2882,7 @@ export default function BulkOutbound({
                     Berikut adalah daftar dokumen order outbound (Pending) yang diinput oleh Administrator. Packer wajib memindai setiap item fisik untuk validasi SKU dan kuantitas sebelum dikirim.
                   </p>
                 </div>
-                <div className="flex flex-wrap items-center gap-3">
-                  <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 text-xs font-bold text-slate-300 cursor-pointer select-none">
-                    <input
-                      type="checkbox"
-                      checked={autoPrintReceipt}
-                      onChange={(e) => setAutoPrintReceipt(e.target.checked)}
-                      className="w-3.5 h-3.5 rounded accent-emerald-500 cursor-pointer"
-                    />
-                    <Printer className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>Auto-Cetak Resi</span>
-                  </label>
-                  {lastPackedReceipt && (
-                    <button
-                      type="button"
-                      onClick={() => setReceiptOrder(lastPackedReceipt)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-500/35 text-xs font-bold text-indigo-300 transition-colors cursor-pointer"
-                      title={`Cetak ulang resi terakhir (${lastPackedReceipt.referenceNumber})`}
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      <span>Cetak Ulang Resi</span>
-                    </button>
-                  )}
+                <div className="flex items-center gap-3">
                   <div className="bg-slate-900 border border-slate-800 px-4 py-2 rounded-xl text-center">
                     <p className="text-[10px] font-bold text-slate-400 uppercase">Total Antrean</p>
                     <p className="text-lg font-black text-amber-400 font-mono">{packerPendingOrders.length} Order</p>
@@ -3267,6 +3258,12 @@ export default function BulkOutbound({
 
                           return displayPackerItems.map((merged) => {
                           const scannedVal = merged.items.reduce((sum, sub) => sum + (packingScannedQty[sub.id] || 0), 0);
+                          const boxTotals = new Map<string, number>();
+                          if (usesPackingBoxes) for (const item of merged.items) {
+                            for (const entry of packingBoxes.current[item.id] || []) {
+                              boxTotals.set(entry.boxNumber, (boxTotals.get(entry.boxNumber) || 0) + entry.qty);
+                            }
+                          }
                           const isDone = scannedVal === merged.totalQty;
                           const percent = Math.min(100, Math.round((scannedVal / merged.totalQty) * 100));
 
@@ -3296,6 +3293,9 @@ export default function BulkOutbound({
                                   </span>
                                   <h4 className="text-xs font-bold text-slate-200">{merged.skuName}</h4>
                                 </div>
+                                {boxTotals.size > 0 && <p className="text-xs">{
+                                  Array.from(boxTotals, ([box, qty]) => box + ': ' + formatNumber(qty) + ' pcs').join(' ? ')
+                                }</p>}
                                 <div className="flex flex-wrap items-center gap-y-1 gap-x-3 text-[11px] text-slate-500">
                                   <span className="flex items-center gap-1">
                                     <strong className="text-slate-400">Rak:</strong> 
@@ -3506,6 +3506,22 @@ export default function BulkOutbound({
                         </p>
                       </div>
 
+                      {usesPackingBoxes && <div className="space-y-2">
+                        <label className="block text-xs font-bold">
+                        No Box Aktif
+                        <input value={activeBox} onChange={event => setActiveBox(event.target.value)} maxLength={40}
+                          className="mt-1 w-full rounded-lg border border-slate-500 bg-transparent p-2 font-mono uppercase"
+                          placeholder="BOX-001" />
+                        </label>
+                        {activeBox.trim() && <BoxReceiptButtons
+                          activeBox={activeBox.trim().toUpperCase()}
+                          onPrintActiveBox={printed => {
+                            const used = new Set(Object.values(packingBoxes.current).flat().map(box => box.boxNumber));
+                            setActiveBox(current => current.trim().toUpperCase() === printed ? nextPackingBoxNumber(printed, used) : current);
+                          }}
+                          items={activeOrder.items.map(item => ({ ...item, packingBoxes: packingBoxes.current[item.id] }))}
+                          currentUser={currentUser} />}
+                      </div>}
                       {/* Simulated laser scan box */}
                       <form 
                         onSubmit={(e) => {
@@ -3661,18 +3677,268 @@ export default function BulkOutbound({
         </div>
       )}
 
-      {/* SHIPPING RECEIPT MODAL (IDENTIK DENGAN PROSES ONLINE) */}
-      {receiptOrder && createPortal(
-        <div className="theme-citrus fixed inset-0 z-[210]">
-          <ShippingReceiptModal
-            isOpen={true}
-            onClose={() => setReceiptOrder(null)}
-            order={receiptOrder}
-            currentUser={currentUser}
-            autoPrint={autoPrintReceipt}
-          />
-        </div>,
-        document.body
+      {/* LAST PACKED ORDER PRINT MODAL */}
+      {lastPackedOrder && (
+        <div className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-[#11141B] border border-slate-800 rounded-2xl w-full max-w-2xl overflow-hidden shadow-2xl animate-in zoom-in-95 duration-150 flex flex-col my-8">
+            
+            {/* Modal Header */}
+            <div className="bg-[#151922] px-6 py-4 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-emerald-400">
+                <CheckCircle className="w-5 h-5 stroke-[2.5]" />
+                <h3 className="font-extrabold text-white text-sm uppercase tracking-wider">Packing Berhasil Diselesaikan!</h3>
+              </div>
+              <button 
+                onClick={() => setLastPackedOrder(null)}
+                className="text-slate-400 hover:text-white transition-colors p-1 rounded-lg hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Modal Body / Printable Container */}
+            <div className="p-6 overflow-y-auto space-y-6 max-h-[70vh]">
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Order <span className="font-mono font-bold text-white bg-slate-800 px-1.5 py-0.5 rounded">{lastPackedOrder.referenceNumber}</span> telah berhasil dipacking dengan kuantitas yang divalidasi penuh. Anda dapat langsung mencetak resi pengiriman / packing slip di bawah ini:
+              </p>
+
+              {isInIframe && (
+                <div className="bg-amber-500/10 border border-amber-500/20 rounded-xl p-3.5 text-xs text-amber-400 flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 shrink-0 text-amber-500 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="font-extrabold uppercase tracking-wide text-[10px]">Peringatan Keamanan Browser (Iframe):</p>
+                    <p className="leading-relaxed text-[11px] text-slate-300">
+                      Browser memblokir pemanggilan dialog printer (<code className="font-mono bg-amber-500/10 px-1 py-0.5 rounded text-amber-400">window.print()</code>) karena aplikasi sedang berjalan di dalam panel preview editor ini. 
+                    </p>
+                    <p className="leading-relaxed text-[11px] text-slate-350">
+                      👉 <strong>Solusi:</strong> Silakan klik tombol <strong>"Buka di Tab Baru" (ikon di pojok kanan atas preview)</strong> agar printer fisik Anda dapat merespon, atau gunakan alternatif tombol <strong>"Salin Teks Resi"</strong> di bawah.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {/* High fidelity thermal receipt / printable slip style container */}
+              <div 
+                id="printable-receipt"
+                className="bg-white text-slate-900 rounded-xl p-6 border-2 border-dashed border-slate-300 shadow-sm font-mono text-xs space-y-4"
+              >
+                {/* Print only CSS */}
+                <style dangerouslySetInnerHTML={{__html: `
+                  @media print {
+                    body:has(#printable-shipping-label-container) #printable-receipt-wrapper { display: none !important; }
+                    /* Reset everything to allow proper multi-page flowing */
+                    html, body, #root, #root > div {
+                      overflow: visible !important;
+                      height: auto !important;
+                      min-height: auto !important;
+                      max-height: none !important;
+                      position: relative !important;
+                      background: white !important;
+                      color: black !important;
+                      padding: 0 !important;
+                      margin: 0 !important;
+                    }
+                    
+                    /* Hide absolutely everything in body by default */
+                    body {
+                      background: white !important;
+                      color: black !important;
+                      visibility: hidden !important;
+                    }
+                    
+                    /* But make sure the printable receipt wrapper and all its contents are visible */
+                    #printable-receipt-wrapper,
+                    #printable-receipt-wrapper * {
+                      visibility: visible !important;
+                    }
+                    
+                    /* Ensure all ancestor divs of the printable wrapper allow overflow and do not enforce fixed size */
+                    div, section, main, header, footer {
+                      overflow: visible !important;
+                      max-height: none !important;
+                      height: auto !important;
+                    }
+                    
+                    /* Disable background dimmers and backdrop blurs during printing */
+                    .fixed {
+                      position: absolute !important;
+                      background: transparent !important;
+                      backdrop-filter: none !important;
+                      box-shadow: none !important;
+                      border: none !important;
+                      left: 0 !important;
+                      top: 0 !important;
+                      width: 100% !important;
+                      height: auto !important;
+                      max-height: none !important;
+                      padding: 0 !important;
+                      margin: 0 !important;
+                      overflow: visible !important;
+                    }
+                    
+                    /* Position the printable wrapper perfectly at the top left of the print viewport */
+                    #printable-receipt-wrapper {
+                      position: absolute !important;
+                      left: 0 !important;
+                      top: 0 !important;
+                      width: 100% !important;
+                      height: auto !important;
+                      overflow: visible !important;
+                      background: white !important;
+                      color: black !important;
+                      margin: 0 !important;
+                      padding: 0 !important;
+                      display: block !important;
+                    }
+                    
+                    /* Style the printable receipt box nicely for full-page standard or thermal prints */
+                    #printable-receipt {
+                      width: 100% !important;
+                      max-width: 100% !important;
+                      border: none !important;
+                      box-shadow: none !important;
+                      padding: 20px !important;
+                      margin: 0 !important;
+                      background: white !important;
+                      color: black !important;
+                    }
+                  }
+                `}} />
+
+                <div id="printable-receipt-wrapper">
+                  {/* Receipt Header */}
+                  <div className="text-center border-b border-slate-300 pb-4 space-y-1">
+                    <h2 className="text-lg font-black tracking-tight text-slate-950">RESI OUTBOUND / PACKING SLIP</h2>
+                    <p className="text-[10px] text-slate-600">INVENTORY WAREHOUSE OFFLINE</p>
+                    <p className="text-[9px] text-slate-500">{new Date().toLocaleString('id-ID')}</p>
+                  </div>
+
+                  {/* Metadata details */}
+                  <div className="grid grid-cols-2 gap-y-2 gap-x-4 text-[11px] border-b border-slate-300 pb-4 mt-4">
+                    <div>
+                      <span className="text-slate-500 uppercase block text-[9px] font-bold">No. Referensi:</span>
+                      <strong className="text-slate-950 font-mono text-xs">{lastPackedOrder.referenceNumber}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 uppercase block text-[9px] font-bold">No. Order / Invoice:</span>
+                      <strong className="text-slate-950 font-mono">{lastPackedOrder.orderNumber || '-'}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 uppercase block text-[9px] font-bold">No. PO:</span>
+                      <strong className="text-slate-950 font-mono">{lastPackedOrder.noPo || '-'}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 uppercase block text-[9px] font-bold">Customer:</span>
+                      <strong className="text-slate-950">{lastPackedOrder.customerName || 'N/A'}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 uppercase block text-[9px] font-bold">Packer / Validator:</span>
+                      <strong className="text-slate-950">{currentUser?.fullName || 'Simulated Packer'}</strong>
+                    </div>
+                    <div>
+                      <span className="text-slate-500 uppercase block text-[9px] font-bold">Status Validasi:</span>
+                      <strong className="text-emerald-700 uppercase">100% VERIFIED</strong>
+                    </div>
+                  </div>
+
+                  {/* Items Table */}
+                  <div className="space-y-2 mt-4">
+                    <span className="text-slate-500 uppercase text-[9px] font-bold block">Detail Item yang Dikemas:</span>
+                    <table className="w-full text-left text-[11px] border-collapse">
+                      <thead>
+                        <tr className="border-b-2 border-slate-950 text-slate-950 font-bold">
+                          <th className="py-1 text-left">SKU / Nama</th>
+                          <th className="py-1 text-center">Rak</th>
+                          <th className="py-1 text-center">Expired</th>
+                          <th className="py-1 text-right">Qty</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {[...lastPackedOrder.items].sort((a: any, b: any) => getLocationRank(a.location || '') - getLocationRank(b.location || '')).map((item: any) => (
+                          <tr key={item.id} className="text-slate-900">
+                            <td className="py-2 pr-2">
+                              <span className="font-bold font-mono">{item.skuId}</span>
+                              <span className="block text-[10px] text-slate-600 line-clamp-1">{item.skuName}</span>
+                            </td>
+                            <td className="py-2 text-center font-mono font-bold text-slate-800">{item.location}</td>
+                            <td className="py-2 text-center text-slate-600 font-mono text-[10px]">{item.expiredDate}</td>
+                            <td className="py-2 text-right font-bold text-slate-950">{formatNumber(item.qty)} pcs</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {/* Summary Totals */}
+                  <div className="border-t border-slate-300 pt-3 flex justify-between items-center text-xs mt-4">
+                    <span className="font-bold text-slate-950">TOTAL BARANG:</span>
+                    <strong className="text-sm font-black text-slate-950 font-mono">{formatNumber(lastPackedOrder.totalQty)} Pcs</strong>
+                  </div>
+
+                  {/* Signatures / Footers */}
+                  <div className="border-t border-dashed border-slate-300 pt-4 flex justify-between items-center text-[10px] text-slate-600 mt-6">
+                    <div className="text-center w-24">
+                      <p className="mb-8">Penerima,</p>
+                      <p className="border-t border-slate-400 pt-1 font-bold">( . . . . . . . . . )</p>
+                    </div>
+                    <div className="text-center w-24">
+                      <p className="mb-8">Packer,</p>
+                      <p className="border-t border-slate-400 pt-1 font-bold">({currentUser?.fullName?.split(' ')[0] || 'Packer'})</p>
+                    </div>
+                  </div>
+
+                  <div className="text-center text-[8px] text-slate-450 pt-4 border-t border-slate-200 mt-6">
+                    Terima kasih atas dedikasi Anda dalam pengemasan yang akurat dan tepat waktu!
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="px-6 py-2 print:hidden"><BoxReceiptButtons items={lastPackedOrder.items} currentUser={currentUser} /></div>
+            {/* Modal Actions */}
+            <div className="bg-[#151922] px-6 py-4 border-t border-slate-800 flex flex-col sm:flex-row gap-3">
+              <button
+                onClick={() => {
+                  window.print();
+                }}
+                className="flex-1 py-3 bg-emerald-500 hover:bg-emerald-450 text-slate-950 text-xs font-black rounded-xl tracking-wider uppercase transition-colors cursor-pointer flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/10"
+              >
+                <Printer className="w-4 h-4" />
+                Cetak Resi / Print Packing Slip
+              </button>
+
+              <button
+                onClick={handleCopyReceipt}
+                className={`px-5 py-3 text-xs font-bold rounded-xl transition-all cursor-pointer flex items-center justify-center gap-2 border ${
+                  copiedReceipt 
+                    ? 'bg-emerald-500/15 border-emerald-500 text-emerald-400' 
+                    : 'bg-[#1a202c] border-slate-800 text-slate-350 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                <ClipboardList className="w-4 h-4" />
+                {copiedReceipt ? 'Teks Resi Disalin!' : 'Salin Teks Resi'}
+              </button>
+
+              <button
+                onClick={handleDownloadReceipt}
+                className="px-5 py-3 text-xs font-bold rounded-xl bg-[#1a202c] border border-slate-800 text-slate-350 hover:text-white hover:bg-slate-800 transition-all cursor-pointer flex items-center justify-center gap-2"
+                title="Unduh resi sebagai file .txt"
+              >
+                <FileText className="w-4 h-4 text-emerald-450" />
+                Unduh File Resi (.txt)
+              </button>
+              
+              <button
+                onClick={() => setLastPackedOrder(null)}
+                className="px-6 py-3 bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-xs font-bold rounded-xl transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+              >
+                Selesai & Lanjut Order Berikutnya
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </div>
+
+          </div>
+        </div>
       )}
 
       {activeModeTab === 'history' && (

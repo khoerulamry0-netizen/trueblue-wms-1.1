@@ -1,8 +1,11 @@
+import { isOperatorCountTab, isStockMonitoringTab, stockMonitoringOnly } from '../utils/stockMonitoringMode';
+import { brand } from '../platform/brand';
+import { moduleEnabled } from '../platform/modules';
+import { evaluateLicense } from '../platform/license';
 import AccountSecurity from './AccountSecurity';
 import React, {useState,useEffect,useRef,useMemo} from 'react';
-import {LayoutDashboard,Package,Truck,ClipboardList,Boxes,ClipboardCheck,ArrowLeftRight,Calendar,LineChart,Database,Users,FileText,Menu,X,KeyRound,LogOut,ChevronRight,Moon,Sun,Scale,ShoppingCart,LayoutGrid,Palette,Check,RotateCcw,Store} from 'lucide-react';
+import {LayoutDashboard,Package,Truck,ClipboardList,Boxes,ClipboardCheck,ArrowLeftRight,Calendar,LineChart,Database,Users,FileText,Menu,X,KeyRound,LogOut,ChevronRight,Moon,Sun,Scale,ShoppingCart,LayoutGrid,Palette,Check,RotateCcw} from 'lucide-react';
 import BranchPanel from './BranchPanel';
-import MarketplaceStoreDropdown from './MarketplaceStoreDropdown';
 import WriteStatus from './WriteStatus';
 import type {UiTheme} from '../utils/uiTheme';
 import type {BranchOperationType, UserAccount} from '../types';
@@ -38,7 +41,7 @@ export default function AppShell({theme,onToggleTheme,children,activeTab,onNavig
    {
      group: t('nav.summary'),
      items: [
-       { id: 'dashboard', label: t('nav.dashboard'), icon: LayoutDashboard, roles: [...management, 'Viewer', 'Shipping'] },
+       { id: 'dashboard', label: t('nav.dashboard'), icon: LayoutDashboard, roles: [...management, 'Viewer'] },
        { id: 'analytics', label: t('nav.analytics'), icon: LineChart, roles: management }
      ]
    },
@@ -51,7 +54,8 @@ export default function AppShell({theme,onToggleTheme,children,activeTab,onNavig
        { id: 'return', label: t('nav.return'), icon: RotateCcw, roles: management },
        { id: 'quick-outbound', label: t('nav.outboundQuick'), icon: ClipboardCheck, roles: management },
        { id: 'bulk-transfer', label: t('nav.warehouseTransfer'), icon: ArrowLeftRight, roles: [...management, 'Viewer'] },
-       { id: 'daily-cycle-count', label: t('nav.stockOpname'), icon: Calendar, roles: management },
+       { id: 'count-barang', label: 'Count Barang', icon: ClipboardList, roles: [...management, 'Operator Opname'] },
+       { id: 'daily-cycle-count', label: t('nav.stockOpname'), icon: Calendar, roles: [...management, 'Operator Opname'] },
        { id: 'reconciliation', label: t('nav.reconciliation'), icon: Scale, roles: management }
      ]
    },
@@ -75,18 +79,23 @@ export default function AppShell({theme,onToggleTheme,children,activeTab,onNavig
      ]
    }] : []),
    {
+     group: t('nav.shippingGroup'),
+     items: [
+       { id: 'shipping-manifest', label: t('nav.shippingManifest'), icon: Truck, roles: [...management, 'Shipping'] }
+     ]
+   },
+   {
      group: t('nav.masterData'),
      items: [
        { id: 'catalog', label: t('nav.catalog'), icon: Database, roles: management },
-       { id: 'marketplace', label: 'Integrasi Marketplace', icon: Store, roles: management },
        { id: 'users', label: t('nav.operators'), icon: Users, roles: management }
      ]
    }
   ];
  }, [t, branchOperationType]);
 
- const homeRoute = currentUser?.role === 'Shipping'
-  ? 'dashboard'
+ const homeRoute = currentUser?.role === 'Operator Opname' ? 'count-barang' : currentUser?.role === 'Shipping'
+  ? (stockMonitoringOnly ? 'dashboard' : 'shipping-manifest')
   : currentUser?.role === 'Picker'
     ? 'picker-hub'
     : currentUser?.role === 'Packer'
@@ -127,20 +136,26 @@ export default function AppShell({theme,onToggleTheme,children,activeTab,onNavig
    document.addEventListener('keydown',key);return()=>{document.body.style.overflow=overflow;document.removeEventListener('keydown',key);if(before?.isConnected)before.focus()};
  },[open]);
  const navigate=(id:string)=>{onNavigate(id);setOpen(false)};
+ const license = useMemo(() => evaluateLicense(), []);
  return <div className={'blues-app-shell'+(desktopCollapsed?' is-sidebar-collapsed':'')}>
   {securityOpen&&<AccountSecurity onClose={()=>setSecurityOpen(false)}/>}
   <a className="blues-skip-link" href="#blues-main">{t('sync.skipToContent')}</a>
   {open&&<button className="blues-sidebar-backdrop" aria-label="Tutup menu navigasi" onClick={()=>setOpen(false)}/>}
-  <aside ref={side} id="blues-sidebar" className={'blues-sidebar'+(open?' is-open':'')} role={open?'dialog':undefined} aria-modal={open?true:undefined} aria-label="Navigasi TRUEBLUE WMS">
-   <div className="blues-brand"><button onClick={()=>navigate(homeRoute)} aria-label="TRUEBLUE WMS — Dashboard"><img src="/trueblue-wms-logo.png" alt="Logo TRUEBLUE WMS"/><span><strong>TRUEBLUE <span>WMS</span></strong><small>WAREHOUSE OPERATION · {branchOperationType}</small></span></button><button data-close-menu className="blues-menu-close blues-icon-button" aria-label="Tutup navigasi" onClick={closeNavigation}><X size={20}/></button></div>
-   <div className="blues-sidebar-scroll"><nav aria-label="Menu utama">{menus.map(group=>{const visible=group.items.filter(item=>!('roles' in item)||item.roles?.includes(currentUser?.role||''));return visible.length?<div className="blues-nav-group" key={group.group}><p className="blues-nav-caption">{group.group}</p>{visible.map(item=><button key={item.id} className={'blues-nav-link'+(activeTab===item.id?' is-active':'')} aria-current={activeTab===item.id?'page':undefined} onClick={()=>navigate(item.id)}><item.icon size={18} strokeWidth={1.7}/><span>{item.label}</span></button>)}</div>:null})}</nav><div ref={setAdminTarget} className="blues-admin-nav"/></div>
-   <div className="blues-sidebar-status"><span className={'blues-status-dot'+(stockSyncState.phase==='synced'&&connected?'':' is-offline')}/><span>{stockSyncState.phase==='syncing'?t('sync.syncing'):stockSyncState.phase==='failed'?t('sync.failed'):connected?t('sync.synced'):t('sync.stale')}</span><small>TRUEBLUE WMS · Copyright by KHOERUL AMRI</small></div>
+  <aside ref={side} id="blues-sidebar" className={'blues-sidebar'+(open?' is-open':'')} role={open?'dialog':undefined} aria-modal={open?true:undefined} aria-label={`Navigasi ${brand.appName}`}>
+   <div className="blues-brand"><button onClick={()=>navigate(homeRoute)} aria-label={`${brand.appName} — Dashboard`}><img src={brand.logo} alt={`Logo ${brand.appName}`}/><span><strong>{brand.appName}</strong><small>{brand.tagline} · {branchOperationType}</small></span></button><button data-close-menu className="blues-menu-close blues-icon-button" aria-label="Tutup navigasi" onClick={closeNavigation}><X size={20}/></button></div>
+   <div className="blues-sidebar-scroll"><nav aria-label="Menu utama">{menus.map(group=>{const visible=group.items.filter(item=>moduleEnabled(item.id) && (currentUser?.role !== 'Operator Opname' || isOperatorCountTab(item.id)) && (!stockMonitoringOnly || isStockMonitoringTab(item.id)) && (!('roles' in item)||item.roles?.includes(currentUser?.role||'')));return visible.length?<div className="blues-nav-group" key={group.group}><p className="blues-nav-caption">{group.group}</p>{visible.map(item=><button key={item.id} className={'blues-nav-link'+(activeTab===item.id?' is-active':'')} aria-current={activeTab===item.id?'page':undefined} onClick={()=>navigate(item.id)}><item.icon size={18} strokeWidth={1.7}/><span>{item.label}</span></button>)}</div>:null})}</nav><div ref={setAdminTarget} className="blues-admin-nav"/></div>
+   <div className="blues-sidebar-status"><span className={'blues-status-dot'+(stockSyncState.phase==='synced'&&connected?'':' is-offline')}/><span>{stockSyncState.phase==='syncing'?t('sync.syncing'):stockSyncState.phase==='failed'?t('sync.failed'):connected?t('sync.synced'):t('sync.stale')}</span><small>{brand.copyright}</small></div>
   </aside>
   <div className="blues-workspace" inert={open?true:undefined}>
    <header className="blues-topbar"><div className="blues-topbar-start"><button ref={toggle} className="blues-menu-toggle blues-icon-button" aria-label={isDesktop&&!desktopCollapsed?'Sembunyikan menu navigasi':'Buka menu navigasi'} aria-expanded={isDesktop?!desktopCollapsed:open} aria-controls="blues-sidebar" onClick={()=>{if(isDesktop)setDesktopCollapsed(value=>!value);else setOpen(true)}}><Menu size={22}/></button><div className="blues-breadcrumb"><span>{t('topbar.workspace')}</span><ChevronRight size={14}/><strong>{active?.label||t('topbar.operations')}</strong></div></div>
-    <div className="blues-topbar-end"><MarketplaceStoreDropdown currentUser={currentUser} onOpenMarketplace={()=>navigate('marketplace')}/><BranchPanel currentUser={currentUser} navigationTarget={adminTarget} onAction={()=>setOpen(false)} onBranchOperationTypeChange={onBranchOperationTypeChange}/><button type="button" className="blues-icon-button blues-lang-toggle" aria-label={language === 'id' ? t('topbar.switchToEnglish') : t('topbar.switchToIndonesian')} title={language === 'id' ? t('topbar.switchToEnglish') : t('topbar.switchToIndonesian')} onClick={toggleLanguage}><span className="font-extrabold text-[11px] font-mono tracking-tight select-none px-1">{language === 'id' ? 'EN' : 'ID'}</span></button><div className="blues-accent-control" ref={accentMenu}><button className="blues-icon-button" aria-label="Pilih warna aksen" title="Warna aksen" aria-haspopup="menu" aria-expanded={accentOpen} onClick={()=>setAccentOpen(value=>!value)}><Palette size={19}/></button>{accentOpen&&<div className="blues-accent-menu" role="menu" aria-label="Warna aksen">{accentOptions.map(option=><div className="blues-accent-row" key={option.id}>{option.id==='custom'?<><label className="blues-accent-option"><span className="blues-accent-swatch" style={{background:customAccent}}/><span>Kustom</span><input className="blues-custom-color" type="color" value={customAccent} aria-label="Pilih warna aksen kustom" onChange={event=>{setCustomAccent(event.target.value);setAccent('custom')}}/>{accent==='custom'&&<Check size={18}/>}</label></>:<button role="menuitemradio" aria-checked={accent===option.id} className="blues-accent-option" onClick={()=>{setAccent(option.id);setAccentOpen(false)}}><span className="blues-accent-swatch" style={{background:option.color}}/><span>{option.label}</span>{accent===option.id&&<Check size={18}/>}</button>}</div>)}</div>}</div><button className="blues-icon-button blues-theme-toggle" aria-label={theme==='dark'?'Gunakan mode terang':'Gunakan mode gelap'} title={theme==='dark'?'Gunakan mode terang':'Gunakan mode gelap'} aria-pressed={theme==='dark'} onClick={onToggleTheme}>{theme==='dark'?<Sun size={19}/>:<Moon size={19}/>}</button><div className="blues-user"><span className="blues-avatar">{currentUser?.fullName?.charAt(0)||'U'}</span><div><strong>{currentUser?.fullName}</strong><small>{currentUser?.role}</small></div></div><button className="blues-icon-button" aria-label={t('topbar.changePassword')} title={t('topbar.changePassword')} onClick={()=>setSecurityOpen(true)}><KeyRound size={18}/></button><button id="header-logout-btn" className="blues-icon-button blues-logout" aria-label={t('topbar.logout')} title={t('topbar.logout')} onClick={onLogout}><LogOut size={18}/></button></div>
+    <div className="blues-topbar-end"><BranchPanel currentUser={currentUser} navigationTarget={currentUser?.role === 'Operator Opname' ? null : adminTarget} branchMasterOnly={stockMonitoringOnly} onAction={()=>setOpen(false)} onOpenWebhook={()=>navigate('marketplace-webhook')} onBranchOperationTypeChange={onBranchOperationTypeChange}/><button type="button" className="blues-icon-button blues-lang-toggle" aria-label={language === 'id' ? t('topbar.switchToEnglish') : t('topbar.switchToIndonesian')} title={language === 'id' ? t('topbar.switchToEnglish') : t('topbar.switchToIndonesian')} onClick={toggleLanguage}><span className="font-extrabold text-[11px] font-mono tracking-tight select-none px-1">{language === 'id' ? 'EN' : 'ID'}</span></button><div className="blues-accent-control" ref={accentMenu}><button className="blues-icon-button" aria-label="Pilih warna aksen" title="Warna aksen" aria-haspopup="menu" aria-expanded={accentOpen} onClick={()=>setAccentOpen(value=>!value)}><Palette size={19}/></button>{accentOpen&&<div className="blues-accent-menu" role="menu" aria-label="Warna aksen">{accentOptions.map(option=><div className="blues-accent-row" key={option.id}>{option.id==='custom'?<><label className="blues-accent-option"><span className="blues-accent-swatch" style={{background:customAccent}}/><span>Kustom</span><input className="blues-custom-color" type="color" value={customAccent} aria-label="Pilih warna aksen kustom" onChange={event=>{setCustomAccent(event.target.value);setAccent('custom')}}/>{accent==='custom'&&<Check size={18}/>}</label></>:<button role="menuitemradio" aria-checked={accent===option.id} className="blues-accent-option" onClick={()=>{setAccent(option.id);setAccentOpen(false)}}><span className="blues-accent-swatch" style={{background:option.color}}/><span>{option.label}</span>{accent===option.id&&<Check size={18}/>}</button>}</div>)}</div>}</div><button className="blues-icon-button blues-theme-toggle" aria-label={theme==='dark'?'Gunakan mode terang':'Gunakan mode gelap'} title={theme==='dark'?'Gunakan mode terang':'Gunakan mode gelap'} aria-pressed={theme==='dark'} onClick={onToggleTheme}>{theme==='dark'?<Sun size={19}/>:<Moon size={19}/>}</button><div className="blues-user"><span className="blues-avatar">{currentUser?.fullName?.charAt(0)||'U'}</span><div><strong>{currentUser?.fullName}</strong><small>{currentUser?.role}</small></div></div><button className="blues-icon-button" aria-label={t('topbar.changePassword')} title={t('topbar.changePassword')} onClick={()=>setSecurityOpen(true)}><KeyRound size={18}/></button><button id="header-logout-btn" className="blues-icon-button blues-logout" aria-label={t('topbar.logout')} title={t('topbar.logout')} onClick={onLogout}><LogOut size={18}/></button></div>
    </header>
    <WriteStatus/>
+   {(license.status === 'grace' || license.status === 'expired') && (
+    <div role="alert" className={'mx-4 mt-3 rounded-xl border px-4 py-2.5 text-xs font-semibold sm:mx-6 ' + (license.status === 'expired' ? 'border-rose-500/60 bg-rose-500/15 text-rose-100' : 'border-amber-500/60 bg-amber-500/15 text-amber-100')}>
+      [{license.companyId}] {license.message}
+    </div>
+   )}
    {showSyncBanner && (
     <div
      role={stockSyncState.phase==='failed'||stockSyncState.stale?'alert':'status'}

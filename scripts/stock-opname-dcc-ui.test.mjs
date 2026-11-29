@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const requireFromRoot = createRequire(path.join(ROOT, 'package.json'));
 const { createServer: createViteServer } = await import(pathToFileURL(requireFromRoot.resolve('vite')).href);
 const { JSDOM } = requireFromRoot('jsdom');
@@ -36,10 +36,13 @@ test('Stock Opname (DCC) hides Jadwal DCC Harian submenu and falls back from sta
     plugins: [
       {
         name: 'virtual-stock-opname-ui-entry',
+        enforce: 'pre',
         resolveId(id) {
+          if (id === '../supabase') return '\0dcc-test-branch';
           if (id === 'virtual:stock-opname-ui-entry') return '\0virtual:stock-opname-ui-entry';
         },
         load(id) {
+          if (id === '\0dcc-test-branch') return "export const getActiveBranch = () => 'CENTER'";
           if (id === '\0virtual:stock-opname-ui-entry') {
             return `
               import React, { act } from 'react';

@@ -7,7 +7,7 @@ const corsHeaders = {
   'Content-Type': 'application/json'
 };
 
-const allowedRoles = new Set(['Admin', 'Administrator', 'Picker', 'Packer', 'Shipping', 'Viewer']);
+const allowedRoles = new Set(['Admin', 'Administrator', 'Picker', 'Packer', 'Shipping', 'Viewer', 'Operator Opname']);
 
 function response(status: number, body: Record<string, unknown>) {
   return new Response(JSON.stringify(body), { status, headers: corsHeaders });
@@ -29,17 +29,22 @@ Deno.serve(async (request) => {
   const { data: authData, error: authError } = await userClient.auth.getUser();
   if (authError || !authData.user) return response(401, { error: 'Sesi masuk tidak valid.' });
 
-  const serviceClient = createClient(url, serviceRoleKey, {
-    auth: { autoRefreshToken: false, persistSession: false }
-  });
-  const { data: actor, error: actorError } = await serviceClient
+  const { data: actor, error: actorError } = await userClient
     .from('profiles')
     .select('role,is_active,branch_id,full_name')
     .eq('id', authData.user.id)
     .maybeSingle();
-  if (actorError || !actor || !actor.is_active || !['Admin', 'Administrator'].includes(actor.role)) {
+  if (actorError) {
+    console.error('admin-users profile lookup failed', actorError.code);
+    return response(500, { error: 'Profil admin gagal diperiksa. Coba masuk ulang atau hubungi administrator.' });
+  }
+  if (!actor || !actor.is_active || !['Admin', 'Administrator'].includes(actor.role)) {
     return response(403, { error: 'Hanya admin WMS yang dapat mengelola akun.' });
   }
+
+  const serviceClient = createClient(url, serviceRoleKey, {
+    auth: { autoRefreshToken: false, persistSession: false }
+  });
 
   let body: Record<string, unknown>;
   try {

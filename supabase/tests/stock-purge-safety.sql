@@ -3,6 +3,8 @@ insert into public.branches(id,name) values('QA_PURGE','Temporary purge test'),(
 insert into auth.users(id,email,raw_user_meta_data) values('00000000-0000-4000-8000-000000000092','purge-test@example.invalid','{}');
 update public.profiles set role='Administrator',branch_id='QA_PURGE',is_active=true where id='00000000-0000-4000-8000-000000000092';
 insert into public.wms_documents(branch_id,collection_name,document_id,payload) values('QA_PURGE','stock','QA1','{"skuId":"QA1","location":"A","expiredDate":"No Expired","qty":10}'),('QA_PURGE','stock','QA2','{"skuId":"QA2","location":"B","expiredDate":"No Expired","qty":5}'),('QA_STALE','stock','QA3','{"skuId":"QA3","location":"C","expiredDate":"No Expired","qty":8}');
+insert into auth.users(id,email,raw_user_meta_data) values('00000000-0000-4000-8000-000000000093','purge-standby-hq@example.invalid','{}');
+update public.profiles set role='Administrator',is_active=true where id='00000000-0000-4000-8000-000000000093';
 set local role authenticated;
 select set_config('request.jwt.claim.sub','00000000-0000-4000-8000-000000000092',true);
 select set_config('request.jwt.claims',jsonb_build_object('sub','00000000-0000-4000-8000-000000000092','session_id','qa-session','amr',jsonb_build_array(jsonb_build_object('method','password','timestamp',extract(epoch from now())-3600)))::text,true);

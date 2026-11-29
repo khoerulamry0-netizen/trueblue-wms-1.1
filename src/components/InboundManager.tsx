@@ -59,6 +59,9 @@ interface ParsedInboundRow {
   poNumber?: string;
   supplierName?: string;
   notes?: string;
+  barcode?: string;
+  condition?: 'GOOD' | 'DAMAGE';
+  boxCount?: string;
   originalText: string;
   isValid: boolean;
   isNewCatalogSku?: boolean;
@@ -262,10 +265,25 @@ export default function InboundManager({
       let rowPo = '';
       let rowSupplier = '';
       let rowNotes = '';
+      let rowBarcode = '';
+      let rowCondition: 'GOOD' | 'DAMAGE' = 'GOOD';
+      let rowBoxCount = '';
 
+      // Pattern TKS: [TKS, Barcode, SKU ID, Qty, Kondisi Barang, ED Barang, Jumlah Box]
+      if (parts[0] === 'TKS' && parts.length >= 6) {
+        rowBarcode = parts[1] === '-' ? '' : (parts[1] || '');
+        rowSku = parts[2] || '';
+        rowQtyStr = parts[3] || '';
+        const rawCond = (parts[4] || 'GOOD').toUpperCase();
+        rowCondition = /DAMAGE|RUSAK|KARANTINA|BAD/.test(rawCond) ? 'DAMAGE' : 'GOOD';
+        rowExp = parts[5] || '';
+        rowBoxCount = parts[6] === '-' ? '' : (parts[6] || '');
+        rowLoc = rowCondition === 'DAMAGE' ? 'KARANTINA' : (parts[7] || defaultLocation || 'RAK-A01');
+        rowNotes = [rowCondition === 'DAMAGE' ? 'Kondisi: Damage' : 'Kondisi: Good', rowBoxCount ? `Box: ${rowBoxCount}` : ''].filter(Boolean).join(' · ');
+      }
       // Pattern A: Template format 6-8 columns:
       // [No PO, Supplier, SKU ID, Nama Barang, Qty Diterima, Lokasi Target, Expired Date, Catatan]
-      if (parts.length >= 6 && (parts[0].toUpperCase().startsWith('PO') || parts[0].includes('/') || isNaN(Number(parts[1].replace(/[^\d]/g, ''))))) {
+      else if (parts.length >= 6 && (parts[0].toUpperCase().startsWith('PO') || parts[0].includes('/') || isNaN(Number(parts[1].replace(/[^\d]/g, ''))))) {
         rowPo = parts[0] || '';
         rowSupplier = parts[1] || '';
         rowSku = parts[2] || '';
@@ -347,6 +365,9 @@ export default function InboundManager({
         poNumber: rowPo,
         supplierName: rowSupplier,
         notes: rowNotes,
+        barcode: rowBarcode || undefined,
+        condition: rowCondition,
+        boxCount: rowBoxCount || undefined,
         originalText: trimmed,
         isValid: true,
         isNewCatalogSku: !catalogMatch
@@ -367,65 +388,38 @@ export default function InboundManager({
   const handleDownloadTemplateExcel = () => {
     const templateData = [
       {
-        'No PO / Surat Jalan': 'PO-2026/09/001',
-        'Supplier / Principal': 'Supplier Contoh',
+        'Barcode': '8991234560001',
         'SKU ID': 'SKU-001',
-        'Nama Barang': 'Barang Contoh 1',
-        'Qty Diterima (Pcs)': 240,
-        'Lokasi Target': 'RAK-A01',
-        'Expired Date (DD/MM/YYYY)': '15/08/2028',
-        'Catatan': 'Penerimaan Inbound Kontainer B2B'
+        'Qty': 120,
+        'Kondisi Barang': 'Good',
+        'ED Barang': '15/08/2028',
+        'Jumlah Box': 5
       },
       {
-        'No PO / Surat Jalan': 'PO-2026/09/001',
-        'Supplier / Principal': 'Supplier Contoh',
+        'Barcode': '8991234560002',
         'SKU ID': 'SKU-002',
-        'Nama Barang': 'Barang Contoh 2',
-        'Qty Diterima (Pcs)': 180,
-        'Lokasi Target': 'RAK-A01',
-        'Expired Date (DD/MM/YYYY)': '15/08/2028',
-        'Catatan': 'Penerimaan Inbound Kontainer B2B'
-      },
-      {
-        'No PO / Surat Jalan': 'PO-2026/09/002',
-        'Supplier / Principal': 'Supplier Contoh',
-        'SKU ID': 'SKU-003',
-        'Nama Barang': 'Barang Contoh 3',
-        'Qty Diterima (Pcs)': 500,
-        'Lokasi Target': 'RAK-A03',
-        'Expired Date (DD/MM/YYYY)': '31/12/2028',
-        'Catatan': 'Restock Gudang Utama'
-      },
-      {
-        'No PO / Surat Jalan': 'PO-2026/09/002',
-        'Supplier / Principal': 'Supplier Contoh',
-        'SKU ID': 'SKU-004',
-        'Nama Barang': 'Barang Contoh 4',
-        'Qty Diterima (Pcs)': 300,
-        'Lokasi Target': 'RAK-A04',
-        'Expired Date (DD/MM/YYYY)': '10/05/2028',
-        'Catatan': 'Restock Gudang Utama'
+        'Qty': 24,
+        'Kondisi Barang': 'Damage',
+        'ED Barang': '31/12/2027',
+        'Jumlah Box': 1
       }
     ];
 
     const worksheet = XLSX.utils.json_to_sheet(templateData);
 
     // Auto-fit column widths
-    const colWidths = [
-      { wch: 22 }, // No PO
-      { wch: 30 }, // Supplier
+    worksheet['!cols'] = [
+      { wch: 20 }, // Barcode
       { wch: 18 }, // SKU ID
-      { wch: 40 }, // Nama Barang
-      { wch: 20 }, // Qty
-      { wch: 16 }, // Lokasi
-      { wch: 26 }, // Exp Date
-      { wch: 35 }  // Catatan
+      { wch: 12 }, // Qty
+      { wch: 18 }, // Kondisi Barang
+      { wch: 16 }, // ED Barang
+      { wch: 14 }  // Jumlah Box
     ];
-    worksheet['!cols'] = colWidths;
 
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, 'TEMPLATE_INBOUND');
-    XLSX.writeFile(workbook, 'Template_Import_Inbound_Massal.xlsx');
+    XLSX.writeFile(workbook, 'Template_Inbound_Upload_TKS.xlsx');
   };
 
   // CSV Download Template Handler
@@ -480,9 +474,10 @@ export default function InboundManager({
             return val !== undefined && val !== null ? String(val).trim() : '';
           };
 
+          const rawBarcode = findKeyVal(['barcode', 'ean', 'upc', 'kodebarcode']);
           const rawSkuId = findKeyVal([
             'skuid', 'sku', 'kodesku', 'kodebarang', 'kode', 'itemcode', 'itemno', 
-            'barcode', 'kodeproduk', 'productcode', 'partnumber', 'idbarang', 'id'
+            'kodeproduk', 'productcode', 'partnumber', 'idbarang', 'id'
           ]);
           const rawName = findKeyVal([
             'namabarang', 'namaproduk', 'productname', 'itemname', 'nama', 'deskripsi', 'description'
@@ -491,9 +486,15 @@ export default function InboundManager({
             'qtyditerimapcs', 'qtyditerima', 'qty', 'quantity', 'jumlah', 'pcs', 
             'kuantitas', 'jumlahpcs', 'diterima', 'totalqty', 'vol', 'volume', 'unit', 'units', 'stokmasuk', 'jumlahmasuk'
           ]);
+          const rawCondition = findKeyVal([
+            'kondisibarang', 'kondisi', 'condition', 'statusbarang', 'status'
+          ]);
           const rawExpiredDate = findKeyVal([
-            'expireddateddmmyyyy', 'expireddate', 'expdate', 'ed', 'tanggalexp', 
+            'edbarang', 'expireddateddmmyyyy', 'expireddate', 'expdate', 'ed', 'tanggalexp', 
             'tanggaled', 'expired', 'tglkadaluarsa', 'kadaluarsa', 'bestbefore', 'tglexp', 'tglkadaluwarsa'
+          ]);
+          const rawBoxCount = findKeyVal([
+            'jumlahbox', 'box', 'jmlbox', 'totalbox', 'karton', 'ctn'
           ]);
           const rawLocation = findKeyVal([
             'lokasitarget', 'targetlocation', 'lokasi', 'rak', 'bin', 'posisi', 
@@ -512,6 +513,10 @@ export default function InboundManager({
           if (supplier && !detectedSupplier) detectedSupplier = supplier;
 
           let skuId = rawSkuId;
+          if (!skuId && rawBarcode) {
+            const matchedByBarcode = stock.find(s => (s.barcode || '').trim().toUpperCase() === rawBarcode.toUpperCase());
+            skuId = matchedByBarcode ? matchedByBarcode.skuId : findSkuId(rawBarcode);
+          }
           // Fallback: If SKU ID is missing but Name exists, search in catalog
           if (!skuId && rawName) {
             const catMatch = catalog.find(c => 
@@ -524,11 +529,16 @@ export default function InboundManager({
           const cleanQty = /^\d+$/.test(String(rawQty).trim()) ? Number(rawQty) : NaN;
 
           if (skuId) {
-            const loc = rawLocation || defaultLocation || 'RAK-A01';
             const exp = normalizeDateToDmy(rawExpiredDate) || normalizeDateToDmy(defaultExpDate) || '31/12/2028';
             const qtyStr = Number.isSafeInteger(cleanQty) && cleanQty > 0 ? String(cleanQty) : `INVALID:${rawQty}`;
-            const cleanName = rawName ? rawName.replace(/\t/g, ' ').trim() : '';
-            lines.push(cleanName ? `${skuId}\t${cleanName}\t${qtyStr}\t${loc}\t${exp}` : `${skuId}\t${qtyStr}\t${loc}\t${exp}`);
+            const isDamage = /damage|rusak|karantina|bad/i.test(rawCondition);
+            if (rawBarcode || rawCondition || rawBoxCount) {
+              lines.push(`TKS\t${rawBarcode || '-'}\t${skuId}\t${qtyStr}\t${isDamage ? 'DAMAGE' : 'GOOD'}\t${exp}\t${rawBoxCount || '-'}\t${rawLocation}`);
+            } else {
+              const loc = rawLocation || defaultLocation || 'RAK-A01';
+              const cleanName = rawName ? rawName.replace(/\t/g, ' ').trim() : '';
+              lines.push(cleanName ? `${skuId}\t${cleanName}\t${qtyStr}\t${loc}\t${exp}` : `${skuId}\t${qtyStr}\t${loc}\t${exp}`);
+            }
           }
         });
 
@@ -660,7 +670,7 @@ export default function InboundManager({
     // Option A: INSTANT PUTAWAY DIRECT TO STOCK
     if (executionMode === 'INSTANT_PUTAWAY') {
       for (const row of validRows) {
-        if (/karantina|quarantine|qc[ _-]*hold|damage|rusak/i.test(row.location)) {
+        if (row.condition !== 'DAMAGE' && /karantina|quarantine|qc[ _-]*hold|damage|rusak/i.test(row.location)) {
           alert(`Rak tujuan [${row.location}] merupakan lokasi karantina atau barang rusak. Ubah ke rak penyimpanan normal untuk penerimaan langsung.`);
           return;
         }
@@ -669,7 +679,7 @@ export default function InboundManager({
         const index = findStockIndex(stock, row.skuId, normEd, row.location, targetId);
         if (index !== -1) {
           const existingStatus = getStockStatus(stock[index]);
-          if (['Damage', 'Expired'].includes(existingStatus)) {
+          if (row.condition !== 'DAMAGE' && ['Damage', 'Expired'].includes(existingStatus)) {
             alert(`Rak tujuan [${row.location}] berisi stok berstatus "${existingStatus}" untuk SKU [${row.skuId}]. Pilih rak lain agar kondisi barang tidak tercampur.`);
             return;
           }
@@ -684,6 +694,7 @@ export default function InboundManager({
         const existingIndex = findStockIndex(updatedStock, row.skuId, normEd, row.location, targetId);
 
         const packSpec = getProductPackSizes(row.skuId);
+        const nextStatus = row.condition === 'DAMAGE' ? 'Damage' : getExpiredStatus(normEd);
 
         if (existingIndex !== -1) {
           const currentItem = updatedStock[existingIndex];
@@ -693,11 +704,12 @@ export default function InboundManager({
           updatedStock[existingIndex] = {
             ...currentItem,
             id: targetId,
+            barcode: row.barcode || currentItem.barcode,
             qty: newQty,
             qtyCtn: packs.qtyCtn,
             qtyInner: packs.qtyInner,
             qtyLoose: packs.qtyLoose,
-            status: getExpiredStatus(normEd)
+            status: nextStatus
           };
         } else {
           const packs = calculatePackQuantities(row.qty, packSpec.qtyCtnSize, packSpec.qtyInnerSize);
@@ -706,6 +718,7 @@ export default function InboundManager({
             id: targetId,
             skuId: row.skuId,
             skuName: row.skuName,
+            barcode: row.barcode,
             expiredDate: normEd,
             location: row.location,
             qty: row.qty,
@@ -715,7 +728,7 @@ export default function InboundManager({
             qtyInnerSize: packSpec.qtyInnerSize,
             qtyInner: packs.qtyInner,
             qtyLoose: packs.qtyLoose,
-            status: getExpiredStatus(normEd),
+            status: nextStatus,
             warehouseId: activeWh?.id || 'WH-CENTRAL',
             warehouseName: activeWh?.name || 'Gudang Pusat'
           });
@@ -729,7 +742,7 @@ export default function InboundManager({
           locationFrom: `PO: ${activePo}`,
           locationTo: row.location,
           qty: row.qty,
-          description: `Inbound Massal PO: ${activePo} [${activeSupplier}]`,
+          description: `Inbound Upload PO: ${activePo} [${row.condition || 'GOOD'}]${row.boxCount ? ` · Box: ${row.boxCount}` : ''}`,
           user: operatorName,
           expiredDate: normEd,
           warehouseId: selectedWarehouseId || 'WH-CENTRAL'

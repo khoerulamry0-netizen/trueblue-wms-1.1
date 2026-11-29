@@ -904,8 +904,13 @@ export function getStockStatus(item: Pick<StockItem, 'expiredDate' | 'status' | 
 
   return dateStatus;
 }
-export function isStockPickable(_item:Pick<StockItem,'expiredDate'|'status'|'location'>):boolean{
- return true;
+export function isStockPickable(item: Pick<StockItem, 'expiredDate' | 'status' | 'location'>): boolean {
+  const location = (item.location || '').toLowerCase();
+  if (/karantina|quarantine|hold|damage|rusak|expired|staging|buffer|urban/.test(location)
+    || (location.includes('transit') && location.trim() !== 'transit')
+    || location.replace(/[-_\s]/g, '').includes('zone1')) return false;
+  if (/hold|karantina|quarantine/i.test(item.status || '')) return false;
+  return !['Damage', 'Expired', 'Karantina'].includes(getStockStatus(item));
 }
 
 // Known pack-size mappings, with editable product-specific values in the catalog

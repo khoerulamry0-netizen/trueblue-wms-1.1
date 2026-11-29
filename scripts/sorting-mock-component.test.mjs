@@ -58,7 +58,6 @@ test('real React sorting component completes batch and refuses reload without re
     await flush(async () => { app = await server.ssrLoadModule('/main.tsx'); });
     await flush(() => input('Pindai keranjang induk (contoh GB-01)...', 'MOCK-BATCH'));
     await flush(() => button('Muat Order').click());
-    await flush(() => button('BIG BASKET OFF').click());
     const scan = async code => {
       await flush(() => input('Tembak barcode SKU untuk sortir...', code));
       await flush(() => document.querySelector('input[placeholder="Tembak barcode SKU untuk sortir..."]').form.dispatchEvent(
@@ -75,7 +74,6 @@ test('real React sorting component completes batch and refuses reload without re
     await flush(() => app.mockRoot.render(createElement(app.MockPage)));
     assert.match(document.body.textContent, /2\/2 pcs/);
     await flush(() => button('Pulihkan sesi').click());
-    await flush(() => button('BIG BASKET OFF').click());
     await scan('DEV-BC-002');
     assert.match(document.body.textContent, /Masukkan ke Keranjang: A2/);
     assert.match(document.body.textContent, /Terpilih: A2/);

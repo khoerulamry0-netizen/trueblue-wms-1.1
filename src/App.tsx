@@ -1,3 +1,8 @@
+import ItemCountIntake from './components/ItemCountIntake';
+import StockMonitoringDashboard from './components/StockMonitoringDashboard';
+import StockCountWorkflow from './components/StockCountWorkflow';
+import { isOperatorCountTab, isStockMonitoringTab, stockMonitoringOnly } from './utils/stockMonitoringMode';
+import { brand } from './platform/brand';
 import {canBrowseInventory,canOpenWork,type OutboundMode} from './utils/dashboardView';
 import {prepareSortingUpdates,type SortingTask} from './utils/orderSorting';
 import { scanServerUnavailable, serverScanValidationAvailable } from './utils/packingValidation';
@@ -17,6 +22,7 @@ import { collection, onSnapshot, doc, setDoc, deleteDoc, writeBatch, getDocs, ha
 import { supabase, isSupabaseConfigured } from './supabase';
 import { branchSupportsOperation } from './utils/orderType';
 import { UnassignedOrdersBanner } from './components/UnassignedOrdersBanner';
+import type { ShippingManifest } from './components/CourierManifestManager';
 import type { MabangScreen } from './components/MabangWmsOutbound';
 import { calculatePackQuantities, getExpiredStatus, formatNumber, getProductPackSizes, deduplicateAndMergeStock, updateDynamicCatalogRegistry, normalizeDateToDmy, getCanonicalStockId, findStockIndex, isZoneOrUrbanLocation, getLockedStockSummary, isNoExpiryDate } from './utils/calculations';
 import { buildCatalogLookupMap, getCatalogItemName, isPlaceholderSkuName, normalizeSkuKey, planCatalogStockBidirectionalSync, resolvePreferredSkuName } from './utils/catalogSync';
@@ -90,7 +96,6 @@ const CekFisik = React.lazy(() => import('./components/CekFisik'));
 const LocationTransferManager = React.lazy(() => import('./components/LocationTransferManager'));
 const UserManagement = React.lazy(() => import('./components/UserManagement'));
 const ProductCatalog = React.lazy(() => import('./components/ProductCatalog'));
-const MarketplaceIntegration = React.lazy(() => import('./components/MarketplaceIntegration'));
 const GoogleWorkspaceSync = React.lazy(() => import('./components/GoogleWorkspaceSync'));
 const ReturnManager = React.lazy(() => import('./components/ReturnManager'));
 const InboundManager = React.lazy(() => import('./components/InboundManager'));
@@ -101,6 +106,8 @@ const ThermalLabelPrinter = React.lazy(() => import('./components/ThermalLabelPr
 const AuditTrail = React.lazy(() => import('./components/AuditTrail'));
 const InventoryReconciliation = React.lazy(() => import('./components/InventoryReconciliation'));
 const PickerHub = React.lazy(() => import('./components/PickerHub'));
+const CourierManifestManager = React.lazy(() => import('./components/CourierManifestManager'));
+const MarketplaceWebhook = React.lazy(() => import('./components/MarketplaceWebhook'));
 
 export default function App() {
   const { t, language, setLanguage } = useLanguage();
@@ -158,6 +165,7 @@ export default function App() {
   const [logs, setLogs] = useState<DccLog[]>([]);
   const [orderHistory, setOrderHistory] = useState<OutboundItem[]>([]);
   const [audits, setAudits] = useState<PhysicalAuditItem[]>([]);
+  const inventoryAudits = useMemo(() => audits.filter(row => !row.itemCount), [audits]);
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
   const [returnHistory, setReturnHistory] = useState<ReturnItem[]>([]);
   const [batches, setBatches] = useState<BatchRecord[]>([]);
@@ -829,9 +837,10 @@ export default function App() {
   };
 
   const saveAuditsState = (updatedAudits: PhysicalAuditItem[]) => {
-    const oldAudits = [...auditsRef.current];
-    setAudits(updatedAudits);
-    broadcastUpdate('SYNC_AUDITS', updatedAudits);
+    const oldAudits = auditsRef.current.filter(row => !row.itemCount);
+    const allAudits = [...updatedAudits, ...auditsRef.current.filter(row => row.itemCount)];
+    setAudits(allAudits);
+    broadcastUpdate('SYNC_AUDITS', allAudits);
     void syncAuditsToSupabase(updatedAudits, oldAudits);
   };
 
@@ -952,58 +961,46 @@ export default function App() {
 
   const runAdminAction = async (body: Record<string, unknown>) => {
     if (!supabase) throw new Error('Supabase belum dikonfigurasi.');
+    const { data, error } = await supabase.functions.invoke('admin-users', { body });
+    if (!error && !data?.error) return;
 
-    let staleCreateRpcNotice = '';
-    if (body.action !== 'invite') {
-      const { data: rpcData, error: rpcError } = await supabase.rpc('admin_manage_user', { body });
-      const rpcObjError =
-        rpcData && typeof rpcData === 'object' && 'error' in rpcData ? String((rpcData as any).error) : '';
-      if (!rpcError && !rpcObjError) {
-        return rpcData;
-      }
-      if (rpcObjError && !/Edge Function admin-users diperlukan/i.test(rpcObjError)) {
-        throw new Error(rpcObjError);
-      }
-      staleCreateRpcNotice = rpcObjError || (rpcError?.code !== 'PGRST202' ? rpcError?.message || '' : '');
+    const useLegacyFallback = body.action !== 'create';
+    const { data: rpcData, error: rpcError } = useLegacyFallback
+      ? await supabase.rpc('admin_manage_user', { body })
+      : { data: null, error: null };
+    if (useLegacyFallback && !rpcError && !(rpcData && typeof rpcData === 'object' && 'error' in rpcData && (rpcData as any).error)) {
+      return;
     }
 
-    const { data, error } = await supabase.functions.invoke('admin-users', { body });
-    if (!error && !data?.error) return data;
-
-    let edgeDetail = data?.error ? String(data.error) : '';
     if (error) {
-      edgeDetail = error.message;
+      let detail = error.message;
       try {
         if ('context' in error && (error as any).context) {
           const res = (error as any).context as Response;
           const cloned = res.clone ? res.clone() : res;
           const json = await cloned.json();
-          if (json?.error) edgeDetail = String(json.error);
-          else if (json?.message) edgeDetail = String(json.message);
-          else if (typeof json === 'string') edgeDetail = json;
+          if (json?.error) detail = json.error;
+          else if (json?.message) detail = json.message;
+          else if (typeof json === 'string') detail = json;
         }
       } catch {
         try {
           const res = (error as any).context as Response;
           const text = await res.text();
-          if (text) edgeDetail = text;
+          if (text) detail = text;
         } catch {}
       }
+      const rpcDetail = rpcData && typeof rpcData === 'object' && 'error' in rpcData ? String((rpcData as any).error) : rpcError?.message;
+      throw new Error(rpcDetail || detail);
     }
-
-    if (/requested function was not found|not_found|failed to send a request to the edge function|404/i.test(edgeDetail)) {
-      throw new Error(
-        staleCreateRpcNotice
-          ? 'Pembuatan akun gagal: fungsi SQL `admin_manage_user` perlu diperbarui di Supabase SQL Editor (jalankan `supabase/migrations/20261123000000_admin_create_user_rpc.sql`) atau deploy Edge Function `admin-users`.'
-          : 'Layanan pembuatan akun belum aktif di Supabase. Jalankan migrasi SQL `20261123000000_admin_create_user_rpc.sql` di Supabase SQL Editor.'
-      );
+    if (data?.error) {
+      const rpcDetail = rpcData && typeof rpcData === 'object' && 'error' in rpcData ? String((rpcData as any).error) : rpcError?.message;
+      throw new Error(rpcDetail || String(data.error));
     }
-
-    throw new Error(edgeDetail || staleCreateRpcNotice || 'Operasi akun gagal.');
   };
 
   const handleAddUser = async (newUser: UserAccount) => {
-    const branchToUse = (newUser.branch_id || getActiveBranch() || 'CENTER').trim();
+    const branchToUse = newUser.branch_id || getActiveBranch() || 'CENTER';
     const finalFullName = (newUser.fullName || newUser.username).trim();
 
     await runAdminAction({
@@ -1135,16 +1132,12 @@ export default function App() {
         barcode: resolvedBarcode,
         qtyCtnSize: newItem.qtyCtnSize,
         qtyInnerSize: newItem.qtyInnerSize,
-        ...(newItem.isBundle && Array.isArray(newItem.bundleComponents) && newItem.bundleComponents.length > 0
-          ? { isBundle: true, bundleComponents: newItem.bundleComponents }
-          : {})
+        sellingPrice: newItem.sellingPrice ?? null
       };
       await setDoc(doc(db, 'catalog', docId), itemToSave);
       const nextCatalog = [...catalogRef.current.filter(c => normalizeSkuKey(c.skuId) !== docId), itemToSave];
       applyCatalogLocalState(nextCatalog);
-      if (!itemToSave.isBundle) {
-        await syncCatalogItemsToStock([itemToSave], nextCatalog);
-      }
+      await syncCatalogItemsToStock([itemToSave], nextCatalog);
       return true;
     } catch (error) {
       console.error('Error adding catalog item: ', error);
@@ -1172,7 +1165,7 @@ export default function App() {
         skuId: docId
       };
 
-      const latestStock = merged.isBundle ? [] : await loadLatestStockForCatalogSync();
+      const latestStock = await loadLatestStockForCatalogSync();
       const batch = writeBatch(db);
       batch.set(doc(db, 'catalog', docId), merged);
 
@@ -1215,88 +1208,16 @@ export default function App() {
     }
   };
 
-  const deleteCatalogItemsByKeys = async (
-    skuIds: string[]
-  ): Promise<{ success: boolean; deletedCount: number; errorMessage?: string }> => {
-    try {
-      const targetKeys = new Set(
-        skuIds.map((id) => normalizeSkuKey(id)).filter(Boolean)
-      );
-      if (targetKeys.size === 0) {
-        return { success: true, deletedCount: 0 };
-      }
-
-      setIsSyncingNow(true);
-
-      let docIdsToDelete: string[] = [];
-      const matchedSkuKeys = new Set<string>(targetKeys);
-
-      if (isSupabaseConfigured && supabase) {
-        const snapshot = await getDocs(collection(db, 'catalog'));
-        const seenDocIds = new Set<string>();
-        for (const entry of snapshot.docs) {
-          const data = entry.data() as Partial<CatalogItem>;
-          const keyById = normalizeSkuKey(entry.id);
-          const keyBySku = normalizeSkuKey(data?.skuId || entry.id);
-          if (targetKeys.has(keyById) || targetKeys.has(keyBySku)) {
-            if (!seenDocIds.has(entry.id)) {
-              seenDocIds.add(entry.id);
-              docIdsToDelete.push(entry.id);
-            }
-            matchedSkuKeys.add(keyById);
-            matchedSkuKeys.add(keyBySku);
-          }
-        }
-      } else {
-        docIdsToDelete = Array.from(
-          new Set(
-            catalogRef.current
-              .filter((c) => targetKeys.has(normalizeSkuKey(c.skuId || c.id)) || targetKeys.has(normalizeSkuKey(c.id)))
-              .map((c) => c.id || normalizeSkuKey(c.skuId))
-              .filter(Boolean)
-          )
-        );
-        if (docIdsToDelete.length === 0) {
-          docIdsToDelete = Array.from(targetKeys);
-        }
-      }
-
-      const chunkSize = 400;
-      for (let i = 0; i < docIdsToDelete.length; i += chunkSize) {
-        const chunk = docIdsToDelete.slice(i, i + chunkSize);
-        const batchDelete = writeBatch(db);
-        chunk.forEach((id) => {
-          batchDelete.delete(doc(db, 'catalog', id));
-        });
-        await batchDelete.commit();
-      }
-
-      const nextCatalog = catalogRef.current.filter(
-        (c) =>
-          !matchedSkuKeys.has(normalizeSkuKey(c.skuId)) &&
-          !matchedSkuKeys.has(normalizeSkuKey(c.id))
-      );
-      applyCatalogLocalState(nextCatalog);
-      setIsSyncingNow(false);
-      return { success: true, deletedCount: docIdsToDelete.length || targetKeys.size };
-    } catch (error) {
-      console.error('Error deleting catalog items: ', error);
-      setIsSyncingNow(false);
-      return {
-        success: false,
-        deletedCount: 0,
-        errorMessage: error instanceof Error ? error.message : 'Gagal menghapus data katalog.',
-      };
-    }
-  };
-
   const handleDeleteCatalogItem = async (skuId: string) => {
-    const res = await deleteCatalogItemsByKeys([skuId]);
-    return res.success;
-  };
-
-  const handleBatchDeleteCatalogItems = async (skuIds: string[]) => {
-    return deleteCatalogItemsByKeys(skuIds);
+    try {
+      const docId = normalizeSkuKey(skuId);
+      await deleteDoc(doc(db, 'catalog', docId));
+      applyCatalogLocalState(catalogRef.current.filter(c => normalizeSkuKey(c.skuId) !== docId));
+      return true;
+    } catch (error) {
+      console.error('Error deleting catalog item: ', error);
+      return false;
+    }
   };
 
   const handleBatchImportCatalog = async (
@@ -1309,6 +1230,7 @@ export default function App() {
         await getDocs(collection(db, 'catalog'));
       }
 
+      const currentMap = buildCatalogLookupMap(catalogRef.current);
       const dedupedNewMap = new Map<string, CatalogItem>();
       items.forEach(item => {
         const docId = normalizeSkuKey(item.skuId);
@@ -1323,12 +1245,12 @@ export default function App() {
           brand: resolvedBrand,
           barcode: resolvedBarcode,
           qtyCtnSize: item.qtyCtnSize,
-          qtyInnerSize: item.qtyInnerSize
+          qtyInnerSize: item.qtyInnerSize,
+          sellingPrice: item.sellingPrice ?? currentMap.get(docId)?.sellingPrice ?? null
         });
       });
 
       const importedCatalogList = Array.from(dedupedNewMap.values());
-      const currentMap = buildCatalogLookupMap(catalogRef.current);
       const chunkSize = 400;
 
       if (mode === 'replace') {
@@ -1355,7 +1277,8 @@ export default function App() {
           (prev.brand || '') !== (nextItem.brand || '') ||
           (prev.barcode || '-') !== (nextItem.barcode || '-') ||
           prev.qtyCtnSize !== nextItem.qtyCtnSize ||
-          prev.qtyInnerSize !== nextItem.qtyInnerSize
+          prev.qtyInnerSize !== nextItem.qtyInnerSize ||
+          (prev.sellingPrice ?? null) !== nextItem.sellingPrice
         );
       });
 
@@ -1527,7 +1450,8 @@ export default function App() {
 
   const [branchOperationType, setBranchOperationType] = useState<BranchOperationType>('HYBRID');
   const [mabangScreen, setMabangScreen] = useState<MabangScreen>('distribution');
-  const [activeTab, setActiveTab] = useState('dashboard');
+  const [requestedTab, setActiveTab] = useState('dashboard');
+  const activeTab = currentUser?.role === 'Operator Opname' ? (isOperatorCountTab(requestedTab) ? requestedTab : 'count-barang') : stockMonitoringOnly && !isStockMonitoringTab(requestedTab) ? 'dashboard' : requestedTab;
   const [inventoryEntryFocus,setInventoryEntryFocus] = useState('ALL');
   const [outboundEntryMode,setOutboundEntryMode] = useState<OutboundMode|undefined>(undefined);
 
@@ -1545,6 +1469,7 @@ export default function App() {
   }, []);
 
   const navigateFromMenu = (tab: string) => {
+    if (currentUser?.role === 'Operator Opname' && !isOperatorCountTab(tab)) return;
     const showB2b = branchSupportsOperation(branchOperationType, 'B2B');
     const showOnline = branchSupportsOperation(branchOperationType, 'ONLINE');
     let nextTab = tab;
@@ -1582,7 +1507,7 @@ export default function App() {
   };
 
   // Enforce role-based and branch-operation-type tab containment:
-  // - Shipping: dashboard read-only (fitur Shipping Manifest sudah dihapus)
+  // - Shipping: hanya 'shipping-manifest'
   // - Picker: 'picker-hub', 'b2b-picking' (B2B/HYBRID), 'online-picking' (ONLINE/HYBRID)
   // - Packer: 'b2b-packing' (B2B/HYBRID), 'online-sorting' & 'online-packing' (ONLINE/HYBRID)
   // - Viewer: 'dashboard', 'inventory', 'bulk-transfer'
@@ -1592,6 +1517,13 @@ export default function App() {
     const showB2b = branchSupportsOperation(branchOperationType, 'B2B');
     const showOnline = branchSupportsOperation(branchOperationType, 'ONLINE');
     const role = currentUser?.role;
+
+    if (role === 'Shipping') {
+      if (!stockMonitoringOnly && activeTab !== 'shipping-manifest') {
+        setActiveTab('shipping-manifest');
+      }
+      return;
+    }
 
     if (role === 'Picker') {
       const allowedPickerTabs = [
@@ -1617,13 +1549,6 @@ export default function App() {
         if (fallbackPackerTab === 'online-sorting') setMabangScreen('sorting');
         else if (fallbackPackerTab === 'online-packing') setMabangScreen('delivery');
         setActiveTab(fallbackPackerTab);
-      }
-      return;
-    }
-
-    if (role === 'Shipping') {
-      if (activeTab !== 'dashboard') {
-        setActiveTab('dashboard');
       }
       return;
     }
@@ -2595,6 +2520,58 @@ export default function App() {
     finally{countSaveLock.current=false;}
   };
 
+  async function saveStockCount(records: PhysicalAuditItem[], approve = false): Promise<boolean> {
+    if (!records.length) return false;
+    const isReview = approve || records.some(record => record.stockCount?.state === 'RECOUNT');
+    if (currentUser?.role === 'Operator Opname') {
+      if (isReview || !supabase) return false;
+      const { error } = await supabase.rpc('submit_operator_stock_count', {
+        p_branch: getActiveBranch(), p_records: records,
+      });
+      if (error) {
+        alert(error.message);
+        return false;
+      }
+      setSyncTrigger(value => value + 1);
+      return true;
+    }
+    if (isReview && !['Admin', 'Administrator'].includes(currentUser?.role || '')) return false;
+    if (isReview && records.some(record => !audits.some(current =>
+      current.id === record.id && current.stockCount?.state === 'PENDING'))) return false;
+
+    const adjustments = [];
+    if (approve) {
+      for (const record of records) {
+        const count = record.stockCount!;
+        const row = stock.find(item => item.id === count.stockId);
+        if (!count.stockId) {
+          if (record.skuName === 'Temuan fisik') continue;
+          if (stock.some(item => item.location.trim().toUpperCase() === record.location &&
+            (item.warehouseId || 'WH-CENTRAL') === count.warehouseId)) {
+            alert('Isi rak berubah sejak dihitung. Minta hitung ulang.');
+            return false;
+          }
+          continue;
+        }
+        if (!row || count.revision === null || row.qty !== record.systemQty ||
+          row.__wms_revision !== count.revision) {
+          alert('Stok berubah sejak dihitung. Minta hitung ulang.');
+          return false;
+        }
+        if (record.difference) adjustments.push({
+          id: row.id, skuId: record.skuId, warehouseId: count.warehouseId,
+          location: record.location, expiredDate: record.expiredDate,
+          newQty: record.physicalQty, expectedQty: record.systemQty,
+          operatorName: currentUser?.fullName || '', notes: 'Persetujuan ' + record.notes,
+        });
+      }
+      records = records.map(record => ({
+        ...record, isAdjusted: record.difference !== 0,
+        stockCount: {...record.stockCount!, state: 'APPROVED'},
+      }));
+    }
+    return handleAdjustStockCountBatch(adjustments, records);
+  }
   // 6. Transfer IN from outside warehouse (External Warehouse)
   const handleTransferInExternal = (
     skuId: string,
@@ -3029,6 +3006,17 @@ export default function App() {
     }catch(error:any){alert('Edit order ditolak: '+(error.message||'Penyimpanan gagal.'));return false;}
     finally{orderEditBusy.current=false;}
   };
+  const cancelQuickOrder = async (items: OutboundItem[], reason: string) => {
+    if (!supabase || !['Admin', 'Administrator'].includes(currentUser?.role || '')) throw new Error('Pembatalan hanya untuk admin.');
+    if (items.length > 100) throw new Error('Order ini melebihi batas 100 baris untuk pembatalan dalam satu transaksi.');
+    const { error } = await supabase.rpc('cancel_wms_orders', {
+      p_branch_id: getActiveBranch(),
+      p_items: items.map(item => ({ id: item.id, expected_revision: (item as OutboundItem & { __wms_revision?: number }).__wms_revision })),
+      p_reason: reason,
+    });
+    if (error) throw error;
+    setSyncTrigger(value => value + 1);
+  };
   const handleEditOrderHistory=(updated:OutboundItem,original:OutboundItem,_isPackerEdit=false):Promise<boolean>=>commitOrderEdits([{updated,original}]);
   const handleBatchEditExpiredDateOrderHistory=(items:OutboundItem[],newRawExpDate:string):Promise<boolean>=>
     commitOrderEdits(items.map(original=>({original,updated:{...original,expiredDate:normalizeDateToDmy(newRawExpDate)}})));
@@ -3198,11 +3186,38 @@ export default function App() {
 
       const planned=prepareOrderCompletion(stockRef.current,orderHistoryRef.current,updates);
       const packingUpdates=updates.filter(u=>!u.isPicking&&u.updatedItems.some(o=>o.status==='Completed'));
+      const boxedUpdates = packingUpdates.filter(update => update.updatedItems.some(item => item.packingBoxes !== undefined));
+      for (const update of boxedUpdates) {
+        const rows = planned.orders.filter(item => item.referenceNumber === update.refNum);
+        for (const item of rows) {
+          const boxes = item.packingBoxes;
+          if (!boxes?.length || new Set(boxes.map(box => box.boxNumber)).size !== boxes.length ||
+            boxes.some(box => !/^[A-Z0-9][A-Z0-9._-]{0,39}$/.test(box.boxNumber) || !Number.isSafeInteger(box.qty) || box.qty <= 0) ||
+            boxes.reduce((total, box) => total + box.qty, 0) !== item.qty) {
+            throw new Error('Total isi box harus sama dengan qty setiap baris order.');
+          }
+        }
+      }
+      // Boxed B2B uses the existing manual order commit when scan RPCs are absent.
+      // Probe before any preparatory write so that path can commit stock and order together.
+      const manualBoxedRefs = new Set<string>();
+      if (supabase) for (const update of boxedUpdates) {
+        const { error } = await supabase.rpc('get_order_scan_status', {
+          p_branch: branchAtStart, p_reference: update.refNum, p_phase: 'packing',
+        });
+        if (error && (error.code === 'PGRST202' || /could not find the function/i.test(error.message))) {
+          manualBoxedRefs.add(update.refNum);
+        } else if (error && !/tidak ditemukan/i.test(error.message)) {
+          throw error;
+        }
+      }
+      const serverPackingUpdates = packingUpdates.filter(update => !manualBoxedRefs.has(update.refNum));
       const serverPackedRefs=new Set<string>();
+      const stagedBoxRevisions = new Map<string, number | null>();
       let stockAlreadyCommitted=false;
 
-      if(packingUpdates.length>0){
-        const packingRefSet=new Set(packingUpdates.map(u=>u.refNum));
+      if(serverPackingUpdates.length>0){
+        const packingRefSet=new Set(serverPackingUpdates.map(u=>u.refNum));
         const unpickedOriginals=planned.originals.filter(o=>packingRefSet.has(o.referenceNumber)&&(!o.picked||!o.stockDeducted));
         if(unpickedOriginals.length>0||planned.changedStock.length>0){
           const prepBatch=writeBatch(db);
@@ -3220,8 +3235,31 @@ export default function App() {
           stockAlreadyCommitted=true;
         }
 
-        for(const u of packingUpdates){
+        for(const u of serverPackingUpdates){
           const origRows=orderHistoryRef.current.filter(o=>o.referenceNumber===u.refNum);
+          if (u.updatedItems.some(item => item.packingBoxes !== undefined)) {
+            if (branchAtStart !== getActiveBranch()) throw new Error('Cabang berubah. Buka ulang order di cabang asal.');
+            const boxBatch = writeBatch(db);
+            const packedRows = planned.orders.filter(item => item.referenceNumber === u.refNum);
+            for (const item of packedRows) {
+              const prior = origRows.find(row => row.id === item.id);
+              const boxes = item.packingBoxes;
+              if (!prior || !boxes?.length || new Set(boxes.map(box => box.boxNumber)).size !== boxes.length ||
+                boxes.some(box => !/^[A-Z0-9][A-Z0-9._-]{0,39}$/.test(box.boxNumber) || !Number.isSafeInteger(box.qty) || box.qty <= 0) ||
+                boxes.reduce((total, box) => total + box.qty, 0) !== item.qty) {
+                throw new Error('Total isi box harus sama dengan qty setiap baris order.');
+              }
+              const pending = !prior.picked || !prior.stockDeducted
+                ? { ...item, status: 'Pending' as const, completedAt: prior.completedAt }
+                : prior;
+              const target = doc(db, 'orders', item.id);
+              boxBatch.set(!prior.picked || !prior.stockDeducted ? target : {
+                ...target, expectedRevision: (prior as OutboundItem & { __wms_revision?: number }).__wms_revision ?? null,
+              }, { ...pending, packingBoxes: boxes });
+            }
+            await boxBatch.commit();
+            for (const item of packedRows) stagedBoxRevisions.set(item.id, doc(db, 'orders', item.id).expectedRevision);
+          }
           const basket=(origRows[0]?.basketNumber||u.updatedItems[0]?.basketNumber||u.refNum).trim().toUpperCase();
           const alreadySorted=origRows.length>0&&origRows.every(o=>Boolean(o.sortedAt?.trim())&&Boolean(o.sortedBy?.trim())&&(o.basketNumber||'').trim().toUpperCase()===basket);
           if(!alreadySorted){
@@ -3250,7 +3288,7 @@ export default function App() {
         for(const s of planned.changedStock)batch.set(doc(db,'stock',s.id),s);
       }
       for(const o of planned.originals)if(!newIds.has(o.id)&&!serverPackedRefs.has(o.referenceNumber))batch.delete({...doc(db,'orders',o.id),expectedRevision:(o as any).__wms_revision??null});
-      for(const o of planned.orders)if(!serverPackedRefs.has(o.referenceNumber))batch.set({...doc(db,'orders',o.id),expectedRevision:(o as any).__wms_revision??null},o);
+      for(const o of planned.orders)if(!serverPackedRefs.has(o.referenceNumber))batch.set({...doc(db,'orders',o.id),expectedRevision:stagedBoxRevisions.get(o.id)??(o as any).__wms_revision??null},o);
       const timestamp=new Date().toISOString();
       for(const u of updates){
         const id='log_order_commit_'+crypto.randomUUID();
@@ -3287,6 +3325,55 @@ export default function App() {
           return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
         })
   );
+
+  const handleUpdateOrdersShipped = async (orderRefs: string[], manifestInfo: Partial<ShippingManifest> = {}, isCancelled = false): Promise<boolean> => {
+    try {
+      if (!orderRefs || orderRefs.length === 0) return true;
+      const refSet = new Set(orderRefs.map(r => r.trim().toUpperCase()));
+      const nowIso = new Date().toISOString();
+      const updated = orderHistoryRef.current.map(item => {
+        const ref1 = (item.referenceNumber || '').trim().toUpperCase();
+        const ref2 = (item.orderNumber || '').trim().toUpperCase();
+        const ref3 = (item.id || '').trim().toUpperCase();
+        if ((ref1 && refSet.has(ref1)) || (ref2 && refSet.has(ref2)) || (ref3 && refSet.has(ref3))) {
+          return {
+            ...item,
+            shipped: !isCancelled,
+            shippedAt: !isCancelled ? (manifestInfo.handedOverAt || nowIso) : undefined,
+            shippedBy: !isCancelled ? (manifestInfo.handedOverBy || currentUser?.fullName || currentUser?.username || 'Petugas Ekspedisi') : undefined,
+            manifestId: !isCancelled ? manifestInfo.manifestId : undefined
+          };
+        }
+        return item;
+      });
+
+      if (supabase) {
+        const { error } = await supabase.rpc('commit_shipping_manifest', {
+          p_request_id: generateRpcRequestId(),
+          p_branch_id: getActiveBranch(),
+          p_order_refs: orderRefs,
+          p_manifest: manifestInfo as Record<string, unknown>,
+          p_action: isCancelled ? 'cancel' : 'create',
+        });
+        if (!error) {
+          setOrderHistory(updated);
+          return true;
+        }
+        if (error.code === 'PGRST202' && currentUser?.role !== 'Shipping') {
+          saveOrderHistoryState(updated);
+          return true;
+        }
+        throw new Error(error.message || 'Gagal memperbarui status manifest pengiriman.');
+      }
+
+      saveOrderHistoryState(updated);
+      return true;
+    } catch (e) {
+      console.error('Failed to update orders shipped status:', e);
+      alert(e instanceof Error ? e.message : 'Gagal memperbarui status manifest pengiriman.');
+      return false;
+    }
+  };
 
   const handleAssignOrderType = async (
     assignments: Array<{ id?: string; referenceNumber?: string; orderType: ChannelOperationType }>
@@ -3423,7 +3510,7 @@ export default function App() {
         <div className="absolute bottom-1/4 right-1/4 translate-x-1/2 translate-y-1/2 w-96 h-96 rounded-full bg-teal-500/10 blur-3xl pointer-events-none"></div>
         <div className="text-center space-y-4 z-10">
           <div className="animate-spin rounded-full h-12 w-12 border-t-2 border-b-2 border-emerald-500 mx-auto mb-2"></div>
-          <p className="text-sm font-semibold tracking-wide text-emerald-400 uppercase">TRUEBLUE WMS</p>
+          <p className="text-sm font-semibold tracking-wide text-emerald-400 uppercase">{brand.appName}</p>
           <p className="text-xs text-slate-400">{t('login.connecting')}</p>
         </div>
       </div>
@@ -3472,12 +3559,12 @@ export default function App() {
           {/* Brand Presentation Section */}
           <div className="md:col-span-5 space-y-6 text-center md:text-left">
             <div className="inline-flex p-1">
-              <img src="/trueblue-wms-logo.png" alt="Logo TRUEBLUE WMS" className="w-40 h-40 sm:w-44 sm:h-44 object-contain drop-shadow-xl" />
+              <img src={brand.logo} alt={`Logo ${brand.appName}`} className="w-40 h-40 sm:w-44 sm:h-44 object-contain drop-shadow-xl" />
             </div>
             <div>
               <h1 className="text-3xl font-black text-white tracking-wider leading-tight uppercase font-sans">
-                TRUEBLUE WMS
-                <span className="text-emerald-400 block text-lg font-bold tracking-widest mt-1">{t('login.brandTag')}</span>
+                {brand.appName}
+                <span className="text-emerald-400 block text-lg font-bold tracking-widest mt-1">{brand.tagline}</span>
               </h1>
               <p className="text-slate-400 text-xs mt-3 leading-relaxed">
                 {t('login.brandDesc')}
@@ -3611,14 +3698,14 @@ export default function App() {
             </form>
 
             <div className="mt-6 pt-4 border-t border-slate-800/80 text-center text-[11px] text-slate-400">
-              <p>© 2026 TRUEBLUE WMS · Copyright by <strong className="text-emerald-400 font-bold">KHOERUL AMRI</strong>. All rights reserved.</p>
+              <p>© {new Date().getFullYear()} {brand.copyright}</p>
             </div>
           </div>
         </div>
 
         {/* Footer login */}
         <footer className="mt-8 text-center text-xs text-slate-500 z-10">
-          <p>© 2026 TRUEBLUE WMS — Copyright by KHOERUL AMRI. All rights reserved.</p>
+          <p>© 2026 TKS WMS — Copyright by KHOERUL AMRI. All rights reserved.</p>
         </footer>
       </div>
     );
@@ -3662,6 +3749,21 @@ export default function App() {
               exit={{ opacity: 0, y: -15 }}
               transition={{ duration: 0.15 }}
             >
+              {stockMonitoringOnly ? <StockMonitoringDashboard
+                catalog={catalog}
+                stock={stock}
+                orders={orderHistory}
+                logs={logs}
+                audits={inventoryAudits}
+                canManage={['Admin', 'Administrator'].includes(currentUser?.role || '')}
+                onNavigate={navigateFromMenu}
+                onInventory={focus => {
+                  if (!canBrowseInventory(currentUser?.role)) return;
+                  setActiveWarehouseFilter('ALL');
+                  setInventoryEntryFocus(focus);
+                  setActiveTab('inventory');
+                }}
+              /> : <>
               <UnassignedOrdersBanner
                 orderHistory={orderHistory}
                 currentUser={currentUser}
@@ -3675,10 +3777,11 @@ export default function App() {
                 returns={returnHistory}
                 onNavigate={navigateFromMenu}
                 onOpenInventory={focus=>{if(!canBrowseInventory(currentUser?.role))return;setActiveWarehouseFilter('ALL');setInventoryEntryFocus(focus);setActiveTab('inventory');}}
-                onOpenWork={stage=>{if(!canOpenWork(currentUser?.role,stage))return;setOutboundEntryMode(stage);setActiveTab(branchSupportsOperation(branchOperationType, 'B2B') ? (stage === 'validate' ? 'b2b-packing' : 'b2b-picking') : 'online-picking');}} 
+                onOpenWork={stockMonitoringOnly ? undefined : stage=>{if(!canOpenWork(currentUser?.role,stage))return;setOutboundEntryMode(stage);setActiveTab(branchSupportsOperation(branchOperationType, 'B2B') ? (stage === 'validate' ? 'b2b-packing' : 'b2b-picking') : 'online-picking');}}
                 userRole={currentUser?.role}
                 currentTheme={theme}
               />
+              </>}
             </motion.div>
           )}
 
@@ -3770,7 +3873,6 @@ export default function App() {
                   allowedModes={allowedModes}
                   initialMode={initialMode}
                   stock={stock}
-                  catalog={catalog}
                   warehouses={warehouses}
                   onProcessOutbound={handleProcessOutbound}
                   currentUser={currentUser}
@@ -3783,6 +3885,7 @@ export default function App() {
                   onDeleteMultipleOrders={handleDeleteMultipleOrders}
                   onClearAllOrderHistory={undefined}
                   onUpdateOrderSession={handleUpdateOrderSession}
+                  onUpdateOrdersShipped={handleUpdateOrdersShipped}
                   onAssignOrderType={handleAssignOrderType}
                 />
               </motion.div>
@@ -3829,6 +3932,30 @@ export default function App() {
             </motion.div>
           )}
 
+          {activeTab === 'shipping-manifest' && (
+            <motion.div key="shipping-manifest" initial={{ opacity: 0, y: 15 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -15 }}>
+              <CourierManifestManager
+                orderHistory={orderHistory}
+                currentUser={currentUser}
+                onUpdateOrdersShipped={handleUpdateOrdersShipped}
+                warehouses={warehouses}
+                selectedWarehouseId={activeWarehouseFilter !== 'ALL' ? activeWarehouseFilter : (warehouses.find(w => w.isCentral)?.id || 'WH-CENTRAL')}
+                onSelectWarehouseId={setActiveWarehouseFilter}
+                branchOperationType={branchOperationType}
+              />
+            </motion.div>
+          )}
+
+          {activeTab === 'marketplace-webhook' && (currentUser?.role === 'Administrator' || currentUser?.role === 'Admin') && (
+            <motion.div key="marketplace-webhook" initial={{ opacity: 0, y: 15 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -15 }}>
+              <MarketplaceWebhook
+                currentUser={currentUser}
+                branchOperationType={branchOperationType}
+                onNavigateTab={navigateFromMenu}
+              />
+            </motion.div>
+          )}
+
           {activeTab === 'quick-outbound' && (
             <motion.div key="quick-outbound" initial={{ opacity: 0, y: 15 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -15 }}>
               <OutboundManager 
@@ -3836,6 +3963,8 @@ export default function App() {
                 orderHistory={orderHistory} 
                 warehouses={warehouses} 
                 onProcessOutbound={handleProcessOutbound}
+                onCancelQuickOrder={cancelQuickOrder}
+                onEditQuickOrder={commitOrderEdits}
                 currentUser={currentUser}
                 branchOperationType={branchOperationType}
               />
@@ -4018,26 +4147,11 @@ export default function App() {
                 onAddCatalogItem={handleAddCatalogItem}
                 onUpdateCatalogItem={handleUpdateCatalogItem}
                 onDeleteCatalogItem={handleDeleteCatalogItem}
-                onBatchDeleteCatalogItems={handleBatchDeleteCatalogItems}
                 onBatchImportCatalog={handleBatchImportCatalog}
                 onSyncStockToCatalog={handleSyncStockToCatalog}
                 onFetchAccessibleBranches={fetchAccessibleBranches}
                 onFetchBranchCatalog={fetchBranchCatalog}
               />
-            </motion.div>
-          )}
-
-          {activeTab === 'marketplace' && (currentUser?.role === 'Administrator' || currentUser?.role === 'Admin') && (
-            <motion.div
-              key="marketplace"
-              initial={{ opacity: 0, y: 15 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -15 }}
-              transition={{ duration: 0.15 }}
-            >
-              <React.Suspense fallback={<div className="rounded-2xl border border-slate-800/80 bg-[#11141B] p-6 text-sm text-slate-400">Memuat integrasi marketplace…</div>}>
-                <MarketplaceIntegration currentUser={currentUser} catalog={catalog} />
-              </React.Suspense>
             </motion.div>
           )}
 
@@ -4081,12 +4195,18 @@ export default function App() {
         </AnimatePresence>
 
         {/* Persistent Cek Fisik (DCC) container: Keeps component alive when user navigates to other tabs */}
-        {hasVisitedDcc && (
+        {activeTab === 'count-barang' && ['Operator Opname', 'Admin', 'Administrator'].includes(currentUser?.role || '') && (
+          <ItemCountIntake key={getActiveBranch()} branch={getActiveBranch()} stock={stock} catalog={catalog} audits={audits}
+            userId={currentUser?.id} isAdmin={['Admin', 'Administrator'].includes(currentUser?.role || '')}
+            onSaved={() => setSyncTrigger(value => value + 1)} />
+        )}
+        {(stockMonitoringOnly || currentUser?.role === 'Operator Opname') && activeTab === 'daily-cycle-count' && <StockCountWorkflow key={getActiveBranch()} stock={stock} audits={audits} user={currentUser} save={saveStockCount} />}
+        {!stockMonitoringOnly && currentUser?.role !== 'Operator Opname' && hasVisitedDcc && (
           <div className={activeTab === 'daily-cycle-count' ? 'block' : 'hidden'}>
             <CekFisik 
               mode="daily-cycle-count"
               stock={stock} 
-              audits={audits}
+              audits={inventoryAudits}
               saveAuditsState={saveAuditsState}
               currentUser={currentUser}
               onAdjustStockCount={handleAdjustStockCount}
@@ -4108,8 +4228,8 @@ export default function App() {
 
       {/* Humble Footer */}
       <footer className="blues-footer">
-        <p>© 2026 TRUEBLUE WMS — Copyright by KHOERUL AMRI. All rights reserved.</p>
-        <p>Warehouse operation · TRUEBLUE</p>
+        <p>© 2026 TKS WMS — Copyright by KHOERUL AMRI. All rights reserved.</p>
+        <p>Warehouse operation · TKS</p>
       </footer>
     </AppShell>
   );
