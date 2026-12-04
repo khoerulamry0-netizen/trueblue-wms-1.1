@@ -97,6 +97,8 @@ export interface OutboundItem {
   orderSource?: string;
   orderTypeAssignedAt?: string;
   orderTypeAssignedBy?: string;
+  bundleSku?: string;
+  bundleQty?: number;
 }
 
 export type BranchOperationType = 'B2B' | 'ONLINE' | 'HYBRID';
@@ -182,6 +184,12 @@ export interface PhysicalAuditItem {
   };
 }
 
+export interface BundleComponent {
+  skuId: string;
+  skuName?: string;
+  qty: number;
+}
+
 export interface CatalogItem {
   sellingPrice?: number | null;
   id: string; // SKU ID
@@ -193,6 +201,8 @@ export interface CatalogItem {
   barcode?: string;
   qtyCtnSize: number;
   qtyInnerSize: number;
+  isBundle?: boolean;
+  bundleComponents?: BundleComponent[];
 }
 
 export interface ReturnItem {
